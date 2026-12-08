@@ -451,6 +451,9 @@ void FrameTransfer::resetPipeline() {
     produceIndex = 0;
     framesProduced = 0;
     roundTripReady = -1;
+    downloadQueries.pending = {};
+    uploadQueries.pending = {};
+    roundTripProfile = {};
     for (int i = 0; i < kSlots; ++i) slots[i].pendingUpload = false;
 }
 
@@ -478,6 +481,8 @@ void FrameTransfer::destroy() {
         srcCtx->vk.DestroyCommandPool(srcCtx->device, srcPool, nullptr);
     if (dstCtx && dstPool && dstCtx->vk.DestroyCommandPool)
         dstCtx->vk.DestroyCommandPool(dstCtx->device, dstPool, nullptr);
+    downloadQueries.destroy(srcCtx);
+    uploadQueries.destroy(dstCtx);
     srcPool = dstPool = VK_NULL_HANDLE;
     srcCtx = dstCtx = nullptr;
 }

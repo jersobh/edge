@@ -15,6 +15,7 @@ struct DeviceContext {
     VkPhysicalDeviceProperties props{};
     VkPhysicalDeviceMemoryProperties memProps{};
     float timestampPeriod = 1.0f;
+    uint32_t timestampValidBits = 0;
     bool extExternalMemoryHost = false;
     bool extExternalMemoryFd = false;
     bool extDmaBuf = false;

@@ -398,6 +398,32 @@ Confirm the layer is live: `edgerun --check`, or `EDGESCALE_VERBOSE=1` (look for
 edgerun --upscaler blit --preset ultra --no-rcas %command%
 ```
 
+### Profile Longshot with both GPUs
+
+Keep the working round-trip path: the dGPU renders and presents; the iGPU upscales.
+Prefix your usual launch with `EDGESCALE_ROUNDTRIP_PROFILE=1` and keep
+`--offload --no-one-way --upscaler edge --edge-mode perf` in the `edgerun` options.
+For a local build, add `--layer-dir "$PWD/build"` from the repository root.
+
+For an FPS comparison, leave the profiler off: Vulkan timestamp commands can
+affect frame pacing. Run the same scene for 60 seconds after shaders are warm,
+and compare frame times and 1% lows. Change one dimension at a time:
+
+- **Render cost:** at 1080p output, compare the working render size with
+  `--render 960x540`.
+- **Output and return-copy cost:** keep `--render 960x540` and compare
+  `--output 1920x1080` against `--output 1280x720`. If the window system fixes the
+  output size, change the window or display mode as well. Check the actual
+  `render=… display=…` extents in the proxy log for each run.
+
+The profiler logs mean/max milliseconds every 120 frames. On the fused path it
+samples one in eight frames and reports GPU download, iGPU upload/upscale/download,
+dGPU return upload, and CPU fence wait separately. These stages overlap, so don't
+add their times together.
+`n/a` means no GPU query result was available. On the chained fallback it reports
+wall time for the forward transfer, upscale call, and return transfer instead.
+Neither mode measures game rendering or the final compositor present.
+
 ## Usage
 
 ```sh

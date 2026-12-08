@@ -57,20 +57,55 @@ const GpuImage& OffloadRoundTrip::submitCustom(FrameTransfer& fwd, FrameTransfer
     dg->loadDispatch();
     ig->loadDispatch();
 
+    auto* profile = roundtrip_profile::enabled() && fwd.framesProduced >= S
+                        ? &back.roundTripProfile
+                        : nullptr;
+    auto& download = fwd.downloadQueries;
+    auto& igpu = back.downloadQueries;
+    auto& upload = back.uploadQueries;
+    // Timestamp commands can serialize work on some drivers. Sample periodic
+    // frames, and collect their results on slot reuse without a new fence wait.
+    const bool sample = profile && profile->frames % 8 == 0;
+    const bool warming = fwd.framesProduced < S;
+    if (sample) {
+        download.init(*dg, 2);
+        igpu.init(*ig, 4);
+        upload.init(*dg, 2);
+    }
+    double fenceWaitMs = 0;
+    auto wait = [&](DeviceContext* ctx, VkFence fence, const char* what) {
+        if (!sample) {
+            waitFence(ctx, fence, what);
+            return;
+        }
+        const auto start = roundtrip_profile::Clock::now();
+        waitFence(ctx, fence, what);
+        fenceWaitMs += roundtrip_profile::elapsedMs(start);
+    };
+
     // B — iGPU: one fused submit (upload → upscale → download). No host wait after.
     auto stageB = [&](int j) {
         FrameTransfer::Slot& fs = fwd.slots[j];
         FrameTransfer::Slot& bs = back.slots[j];
         if (!fs.pendingUpload) return;
-        waitFence(dg, fs.srcFence, "rt B wait download");      // A(j) wrote fwd buf
-        waitFence(dg, bs.dstFence, "rt B wait back reuse");    // prior C read back buf
-        waitFence(ig, bs.srcFence, "rt B wait igpu reuse");    // prior B on this slot
+        wait(dg, fs.srcFence, "rt B wait download");      // A(j) wrote fwd buf
+        wait(dg, bs.dstFence, "rt B wait back reuse");    // prior C read back buf
+        // A(j) waited for the prior B before writing and queuing this slot.
+        if (warming) wait(ig, bs.srcFence, "rt B wait igpu reuse");
+        if (profile) {
+            igpu.read(*ig, j, {&profile->igpuUpload, &profile->upscale, &profile->igpuDownload});
+        }
         resetFence(ig, bs.srcFence, "rt B reset");
         beginOneShot(ig, bs.srcCmd);
+        if (sample) igpu.begin(*ig, bs.srcCmd, j, VK_PIPELINE_STAGE_TOP_OF_PIPE_BIT);
         fwd.recordUpload(bs.srcCmd, j);
+        if (sample) igpu.stamp(*ig, bs.srcCmd, j, 1);
         const GpuImage& upOut = recordFn(user, bs.srcCmd, fs.dstOptimal);
+        if (sample) igpu.stamp(*ig, bs.srcCmd, j, 2);
         back.recordDownload(bs.srcCmd, upOut, j, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL);
+        if (sample) igpu.stamp(*ig, bs.srcCmd, j, 3);
         endSubmit(ig, bs.srcCmd, bs.srcFence, "rt B submit");
+        if (sample) igpu.submitted(j);
         fs.pendingUpload = false;
         bs.pendingUpload = true;
     };
@@ -80,12 +115,17 @@ const GpuImage& OffloadRoundTrip::submitCustom(FrameTransfer& fwd, FrameTransfer
     auto stageC = [&](int i) {
         FrameTransfer::Slot& bs = back.slots[i];
         if (!bs.pendingUpload) return;
-        waitFence(ig, bs.srcFence, "rt C wait igpu");
-        waitFence(dg, bs.dstFence, "rt C wait reuse");
+        wait(ig, bs.srcFence, "rt C wait igpu");
+        // B(i) waited for the prior C before reusing the return buffer.
+        if (warming) wait(dg, bs.dstFence, "rt C wait reuse");
+        if (profile) upload.read(*dg, i, {&profile->returnUpload});
         resetFence(dg, bs.dstFence, "rt C reset");
         beginOneShot(dg, bs.dstCmd);
+        if (sample) upload.begin(*dg, bs.dstCmd, i, VK_PIPELINE_STAGE_TOP_OF_PIPE_BIT);
         back.recordUpload(bs.dstCmd, i);
+        if (sample) upload.stamp(*dg, bs.dstCmd, i, 1);
         endSubmit(dg, bs.dstCmd, bs.dstFence, "rt C submit");
+        if (sample) upload.submitted(i);
         bs.pendingUpload = false;
         back.roundTripReady = i;
     };
@@ -95,21 +135,27 @@ const GpuImage& OffloadRoundTrip::submitCustom(FrameTransfer& fwd, FrameTransfer
         FrameTransfer::Slot& fs = fwd.slots[k];
         FrameTransfer::Slot& bs = back.slots[k];
         if (fs.pendingUpload) stageB(k); // never in steady state; keeps flags consistent
-        waitFence(dg, fs.srcFence, "rt A wait reuse");          // prior A on this slot
-        waitFence(ig, bs.srcFence, "rt A wait igpu read");      // prior B read fwd buf
+        if (warming) wait(dg, fs.srcFence, "rt A wait reuse");
+        wait(ig, bs.srcFence, "rt A wait igpu read");      // prior B read fwd buf
+        // After the first ring, B has already waited for the prior A.
+        if (profile) download.read(*dg, k, {&profile->download});
         resetFence(dg, fs.srcFence, "rt A reset");
         beginOneShot(dg, fs.srcCmd);
+        if (sample) download.begin(*dg, fs.srcCmd, k, VK_PIPELINE_STAGE_TRANSFER_BIT);
         fwd.recordDownload(fs.srcCmd, appImage, k, appLayout);
+        if (sample) download.stamp(*dg, fs.srcCmd, k, 1);
         endSubmit(dg, fs.srcCmd, fs.srcFence, "rt A submit", waitSemCount, waitSems, waitStages);
+        if (sample) download.submitted(k);
         fs.pendingUpload = true;
     };
 
     const int k = fwd.produceIndex % S;
-    // B and C first: C must precede A on the dGPU queue, otherwise A's
-    // ALL_COMMANDS barrier would hold the upload until the app frame finishes.
-    stageB((k + S - 1) % S);
+    // Start the older frame's return before waiting on the newer frame's
+    // download in B. C must still precede A on the dGPU queue, where A waits
+    // on the app's semaphores. The three stages use distinct ring slots.
     stageC((k + S - 2) % S);
     stageA(k);
+    stageB((k + S - 1) % S);
 
     if (back.roundTripReady < 0) {
         // Cold start (first frame after init/resize): drain synchronously so the
@@ -120,6 +166,11 @@ const GpuImage& OffloadRoundTrip::submitCustom(FrameTransfer& fwd, FrameTransfer
 
     fwd.produceIndex = (k + 1) % S;
     if (fwd.framesProduced < (1 << 30)) ++fwd.framesProduced;
+    if (profile) {
+        if (sample) profile->fenceWait.add(fenceWaitMs);
+        profile->report(true, FrameTransfer::backendName(fwd.backend),
+                        FrameTransfer::backendName(back.backend));
+    }
     return back.slots[back.roundTripReady].dstOptimal;
 }
 

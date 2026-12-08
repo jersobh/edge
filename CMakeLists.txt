@@ -383,6 +383,31 @@ if(XFSR_BUILD_BENCH)
   target_link_libraries(vulkan_vram_test PRIVATE ${CMAKE_DL_LIBS})
 endif()
 
+add_executable(edgescale_roundtrip_profile_test EXCLUDE_FROM_ALL tests/roundtrip_profile_test.cpp)
+target_include_directories(edgescale_roundtrip_profile_test PRIVATE
+  src
+  ${vulkan_headers_SOURCE_DIR}/include
+  ${volk_SOURCE_DIR}
+)
+target_compile_definitions(edgescale_roundtrip_profile_test PRIVATE VK_NO_PROTOTYPES)
+
+add_executable(edgescale_roundtrip_pipeline_test EXCLUDE_FROM_ALL
+  tests/roundtrip_pipeline_test.cpp
+  layer/xfsr_layer_entry.c
+  $<TARGET_OBJECTS:xfsr_core_layer>
+)
+target_include_directories(edgescale_roundtrip_pipeline_test PRIVATE
+  src
+  ${vulkan_headers_SOURCE_DIR}/include
+  ${volk_SOURCE_DIR}
+)
+target_compile_definitions(edgescale_roundtrip_pipeline_test PRIVATE VK_NO_PROTOTYPES)
+if(WIN32)
+  target_link_libraries(edgescale_roundtrip_pipeline_test PRIVATE user32)
+else()
+  target_link_libraries(edgescale_roundtrip_pipeline_test PRIVATE ${CMAKE_DL_LIBS})
+endif()
+
 # Hybrid VRAM Manager: Observability Tool
 add_executable(vram_monitor
   src/vram_monitor/vram_monitor.cpp

@@ -43,6 +43,7 @@ static void createLogicalDevice(DeviceContext& ctx, VkSurfaceKHR surface,
     if (ctx.graphicsFamily == UINT32_MAX) {
         throw std::runtime_error(std::string("No graphics queue on ") + ctx.props.deviceName);
     }
+    ctx.timestampValidBits = families[ctx.graphicsFamily].timestampValidBits;
     if (!ctx.canPresent) {
         ctx.presentFamily = ctx.graphicsFamily;
     }
@@ -192,6 +193,14 @@ void DeviceContext::adopt(VkPhysicalDevice phys, VkDevice dev, uint32_t graphics
     vkGetPhysicalDeviceProperties(phys, &props);
     vkGetPhysicalDeviceMemoryProperties(phys, &memProps);
     timestampPeriod = props.limits.timestampPeriod;
+    timestampValidBits = 0;
+    if (vkGetPhysicalDeviceQueueFamilyProperties) {
+        uint32_t count = 0;
+        vkGetPhysicalDeviceQueueFamilyProperties(phys, &count, nullptr);
+        std::vector<VkQueueFamilyProperties> families(count);
+        vkGetPhysicalDeviceQueueFamilyProperties(phys, &count, families.data());
+        if (graphicsFamily < count) timestampValidBits = families[graphicsFamily].timestampValidBits;
+    }
     loadDispatch();
     makeCurrent();
     vk.GetDeviceQueue(device, graphicsFamily, 0, &graphicsQueue);

@@ -2,6 +2,7 @@
 
 #include "dual_devices.hpp"
 #include "gpu_image.hpp"
+#include "roundtrip_profile.hpp"
 
 // Cross-device frame handoff.
 // Prefer: dma-buf fd export/import (VK_EXT_external_memory_dma_buf).
@@ -57,6 +58,9 @@ struct FrameTransfer {
     int framesProduced = 0;
     // OffloadRoundTrip: newest back-haul slot uploaded to the dGPU (-1 = pipe empty).
     int roundTripReady = -1;
+    roundtrip_profile::Queries<kSlots> downloadQueries;
+    roundtrip_profile::Queries<kSlots> uploadQueries;
+    roundtrip_profile::Window roundTripProfile;
 
     void init(DeviceContext* src, DeviceContext* dst);
     void resize(uint32_t w, uint32_t h, VkFormat fmt = VK_FORMAT_R8G8B8A8_UNORM,

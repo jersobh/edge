@@ -4171,82 +4171,78 @@ VKAPI_ATTR VkResult VKAPI_CALL xfsr_QueuePresentKHR(VkQueue queue,
         const GpuImage* frameImg = &ps->appImages[idx];
         bool roundtripUpscaled = false;
         if (ps->zinkOffloadRoundtrip && dd->xferReady && dd->xferBackReady) {
-            std::vector<VkPipelineStageFlags> stages;
-            if (pPresentInfo->waitSemaphoreCount > 0) {
-                stages.assign(pPresentInfo->waitSemaphoreCount, VK_PIPELINE_STAGE_TRANSFER_BIT);
+            const uint32_t waitCount = pPresentInfo->waitSemaphoreCount;
+            const VkSemaphore* waitSems = waitCount ? pPresentInfo->pWaitSemaphores : nullptr;
+            // Avoid a heap allocation on each present for small semaphore lists.
+            static constexpr VkPipelineStageFlags smallStages[] = {
+                VK_PIPELINE_STAGE_TRANSFER_BIT, VK_PIPELINE_STAGE_TRANSFER_BIT,
+                VK_PIPELINE_STAGE_TRANSFER_BIT, VK_PIPELINE_STAGE_TRANSFER_BIT};
+            std::vector<VkPipelineStageFlags> extraStages;
+            const VkPipelineStageFlags* waitStagePtr = waitCount ? smallStages : nullptr;
+            if (waitCount > std::size(smallStages)) {
+                extraStages.assign(waitCount, VK_PIPELINE_STAGE_TRANSFER_BIT);
+                waitStagePtr = extraStages.data();
             }
-            const VkSemaphore* waitSems =
-                pPresentInfo->waitSemaphoreCount > 0 ? pPresentInfo->pWaitSemaphores : nullptr;
-            const VkPipelineStageFlags* waitStagePtr = stages.empty() ? nullptr : stages.data();
             const bool fused = !OffloadRoundTrip::legacyRequested() &&
                                dd->xfer.usesGpuBuffer() && dd->xferBack.usesGpuBuffer();
+            auto chained = [&](auto& upscaler) -> const GpuImage& {
+                double copyMs = 0, totalMs = 0;
+                auto* profile = roundtrip_profile::enabled()
+                                    ? &dd->xferBack.roundTripProfile
+                                    : nullptr;
+                auto start = profile ? roundtrip_profile::Clock::now()
+                                     : roundtrip_profile::Clock::time_point{};
+                const GpuImage& onIgpu = dd->xfer.transferPipeline(
+                    ps->appImages[idx], copyMs, totalMs, waitCount, waitSems, waitStagePtr,
+                    VK_IMAGE_LAYOUT_PRESENT_SRC_KHR);
+                if (profile) {
+                    profile->forwardCall.add(roundtrip_profile::elapsedMs(start));
+                    start = roundtrip_profile::Clock::now();
+                }
+
+                dd->igpu.resetAndBegin();
+                upscaler.record(dd->igpu.cmd, onIgpu);
+                dd->igpu.endSubmitWait();
+                if (profile) {
+                    profile->upscaleCall.add(roundtrip_profile::elapsedMs(start));
+                    start = roundtrip_profile::Clock::now();
+                }
+
+                const GpuImage& onDgpu = dd->xferBack.transferPipeline(
+                    upscaler.output(), copyMs, totalMs, 0, nullptr, nullptr,
+                    VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL);
+                if (profile) {
+                    profile->returnCall.add(roundtrip_profile::elapsedMs(start));
+                    profile->report(false, FrameTransfer::backendName(dd->xfer.backend),
+                                    FrameTransfer::backendName(dd->xferBack.backend));
+                }
+                return onDgpu;
+            };
             if (ps->useFsr) {
                 if (fused) {
                     frameImg = &OffloadRoundTrip::submit(
                         dd->xfer, dd->xferBack, ps->fsr, ps->appImages[idx],
-                        pPresentInfo->waitSemaphoreCount, waitSems, waitStagePtr,
-                        VK_IMAGE_LAYOUT_PRESENT_SRC_KHR);
+                        waitCount, waitSems, waitStagePtr, VK_IMAGE_LAYOUT_PRESENT_SRC_KHR);
                 } else {
-                    double memcpyMs = 0, totalMs = 0;
-                    const GpuImage& onIgpu = dd->xfer.transferPipeline(
-                        ps->appImages[idx], memcpyMs, totalMs, pPresentInfo->waitSemaphoreCount,
-                        waitSems, waitStagePtr, VK_IMAGE_LAYOUT_PRESENT_SRC_KHR);
-
-                    dd->igpu.resetAndBegin();
-                    ps->fsr.record(dd->igpu.cmd, onIgpu);
-                    dd->igpu.endSubmitWait();
-
-                    frameImg = &dd->xferBack.transferPipeline(
-                        ps->fsr.output(), memcpyMs, totalMs, 0, nullptr, nullptr,
-                        VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL);
-                    (void)memcpyMs;
-                    (void)totalMs;
+                    frameImg = &chained(ps->fsr);
                 }
                 roundtripUpscaled = true;
             } else if (ps->useNis && ps->nis.ctx) {
                 if (fused) {
                     frameImg = &OffloadRoundTrip::submit(
                         dd->xfer, dd->xferBack, ps->nis, ps->appImages[idx],
-                        pPresentInfo->waitSemaphoreCount, waitSems, waitStagePtr,
-                        VK_IMAGE_LAYOUT_PRESENT_SRC_KHR);
+                        waitCount, waitSems, waitStagePtr, VK_IMAGE_LAYOUT_PRESENT_SRC_KHR);
                 } else {
-                    double memcpyMs = 0, totalMs = 0;
-                    const GpuImage& onIgpu = dd->xfer.transferPipeline(
-                        ps->appImages[idx], memcpyMs, totalMs, pPresentInfo->waitSemaphoreCount,
-                        waitSems, waitStagePtr, VK_IMAGE_LAYOUT_PRESENT_SRC_KHR);
-
-                    dd->igpu.resetAndBegin();
-                    ps->nis.record(dd->igpu.cmd, onIgpu);
-                    dd->igpu.endSubmitWait();
-
-                    frameImg = &dd->xferBack.transferPipeline(
-                        ps->nis.output(), memcpyMs, totalMs, 0, nullptr, nullptr,
-                        VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL);
-                    (void)memcpyMs;
-                    (void)totalMs;
+                    frameImg = &chained(ps->nis);
                 }
                 roundtripUpscaled = true;
             } else if (ps->useEdge && ps->edge.ctx) {
                 if (fused) {
                     frameImg = &OffloadRoundTrip::submit(
                         dd->xfer, dd->xferBack, ps->edge, ps->appImages[idx],
-                        pPresentInfo->waitSemaphoreCount, waitSems, waitStagePtr,
-                        VK_IMAGE_LAYOUT_PRESENT_SRC_KHR);
+                        waitCount, waitSems, waitStagePtr, VK_IMAGE_LAYOUT_PRESENT_SRC_KHR);
                 } else {
-                    double memcpyMs = 0, totalMs = 0;
-                    const GpuImage& onIgpu = dd->xfer.transferPipeline(
-                        ps->appImages[idx], memcpyMs, totalMs, pPresentInfo->waitSemaphoreCount,
-                        waitSems, waitStagePtr, VK_IMAGE_LAYOUT_PRESENT_SRC_KHR);
-
-                    dd->igpu.resetAndBegin();
-                    ps->edge.record(dd->igpu.cmd, onIgpu);
-                    dd->igpu.endSubmitWait();
-
-                    frameImg = &dd->xferBack.transferPipeline(
-                        ps->edge.output(), memcpyMs, totalMs, 0, nullptr, nullptr,
-                        VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL);
-                    (void)memcpyMs;
-                    (void)totalMs;
+                    frameImg = &chained(ps->edge);
                 }
                 roundtripUpscaled = true;
             } else if (ps->edge.ctx && fused) {
@@ -4255,8 +4251,7 @@ VKAPI_ATTR VkResult VKAPI_CALL xfsr_QueuePresentKHR(VkQueue queue,
                     ps->useNearest ? VK_FILTER_NEAREST : VK_FILTER_LINEAR;
                 frameImg = &OffloadRoundTrip::submitBlit(
                     dd->xfer, dd->xferBack, ps->edge, ps->appImages[idx],
-                    pPresentInfo->waitSemaphoreCount, waitSems, waitStagePtr,
-                    VK_IMAGE_LAYOUT_PRESENT_SRC_KHR, filt);
+                    waitCount, waitSems, waitStagePtr, VK_IMAGE_LAYOUT_PRESENT_SRC_KHR, filt);
                 roundtripUpscaled = true;
             }
             (void)queue;
@@ -4651,26 +4646,32 @@ VKAPI_ATTR VkResult VKAPI_CALL xfsr_QueuePresentKHR(VkQueue queue,
 
         vkCheck(pd.EndCommandBuffer(cmd), "end cmd");
 
-        // Same-GPU: chain app present-wait semaphores into this submit (no host stall).
-        std::vector<VkSemaphore> waitSems;
-        std::vector<VkPipelineStageFlags> waitStages;
-        waitSems.reserve(pPresentInfo->waitSemaphoreCount + 1u);
-        waitStages.reserve(pPresentInfo->waitSemaphoreCount + 1u);
-        // Classic iGPU-present / Zink round-trip already waited in the transfer submit.
-        if (!ps->offloadIgpu) {
-            for (uint32_t i = 0; i < pPresentInfo->waitSemaphoreCount; ++i) {
-                waitSems.push_back(pPresentInfo->pWaitSemaphores[i]);
-                waitStages.push_back(VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT |
-                                     VK_PIPELINE_STAGE_TRANSFER_BIT);
-            }
-        }
-        waitSems.push_back(acqSem);
-        waitStages.push_back(VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT | VK_PIPELINE_STAGE_TRANSFER_BIT);
-
+        // Offload already consumed the app's semaphores in the transfer submit.
+        // The usual present needs only acqSem; keep small lists on the stack.
+        constexpr VkPipelineStageFlags waitStage =
+            VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT | VK_PIPELINE_STAGE_TRANSFER_BIT;
+        const uint32_t appWaitCount = ps->offloadIgpu ? 0 : pPresentInfo->waitSemaphoreCount;
+        VkSemaphore localSems[4] = {acqSem};
+        const VkPipelineStageFlags localStages[] = {waitStage, waitStage, waitStage, waitStage};
+        std::vector<VkSemaphore> extraSems;
+        std::vector<VkPipelineStageFlags> extraWaitStages;
         VkSubmitInfo si{VK_STRUCTURE_TYPE_SUBMIT_INFO};
-        si.waitSemaphoreCount = static_cast<uint32_t>(waitSems.size());
-        si.pWaitSemaphores = waitSems.data();
-        si.pWaitDstStageMask = waitStages.data();
+        si.waitSemaphoreCount = appWaitCount + 1;
+        if (appWaitCount < std::size(localSems)) {
+            for (uint32_t i = 0; i < appWaitCount; ++i)
+                localSems[i] = pPresentInfo->pWaitSemaphores[i];
+            localSems[appWaitCount] = acqSem;
+            si.pWaitSemaphores = localSems;
+            si.pWaitDstStageMask = localStages;
+        } else {
+            extraSems.reserve(si.waitSemaphoreCount);
+            extraSems.insert(extraSems.end(), pPresentInfo->pWaitSemaphores,
+                             pPresentInfo->pWaitSemaphores + appWaitCount);
+            extraSems.push_back(acqSem);
+            extraWaitStages.assign(si.waitSemaphoreCount, waitStage);
+            si.pWaitSemaphores = extraSems.data();
+            si.pWaitDstStageMask = extraWaitStages.data();
+        }
         si.commandBufferCount = 1;
         si.pCommandBuffers = &cmd;
         si.signalSemaphoreCount = 1;
