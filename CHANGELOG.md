@@ -6,12 +6,6 @@ Format based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 Versioning follows [Semantic Versioning](https://semver.org/).
 
 
-## [Unreleased]
-
-### Fixed
-
-- **Longshot dual-GPU hang (NVIDIA present-gate + Vega one-way WSI)**: `edgerun` detects Longshot and defaults to **round-trip** offload (dGPU present, iGPU Edge) so both GPUs stay in use without opaque iGPU WSI. Forced `--hybrid` / `--one-way` sets `RX_VK_PRESENT_GATE=0`. The layer uses 1s timeouts on one-way acquire/present fences and falls back to round-trip on timeout; one-way iGPU swapchains prefer MAILBOX over FIFO.
-
 ## [0.16.0] — 2026-11-15
 
 ### Added
