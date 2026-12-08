@@ -6,6 +6,30 @@ Format based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 Versioning follows [Semantic Versioning](https://semver.org/).
 
 
+## [Unreleased]
+
+### Fixed
+
+- **Longshot dual-GPU hang (NVIDIA present-gate + Vega one-way WSI)**: `edgerun` detects Longshot and defaults to **round-trip** offload (dGPU present, iGPU Edge) so both GPUs stay in use without opaque iGPU WSI. Forced `--hybrid` / `--one-way` sets `RX_VK_PRESENT_GATE=0`. The layer uses 1s timeouts on one-way acquire/present fences and falls back to round-trip on timeout; one-way iGPU swapchains prefer MAILBOX over FIFO.
+
+## [0.16.0] — 2026-11-15
+
+### Added
+
+- **VRAM pressure policy**: when dGPU heap is ~full and util is low (thrash pattern), toast guidance, suspend `--spoof-vram` / host spill (`EDGESCALE_SPOOF_VRAM_FORCE=1` to keep), drop Edge to `perf`, disable round-trip offload live, and nudge adaptive scale. Hybrid/one-way prompts restart with `--no-offload`. Disable with `EDGESCALE_VRAM_PRESSURE=0`.
+- **EdgePass quality upgrade (zero-LDS)**: real luma Catmull-Rom 4×4 + chroma bilinear, diagonal/tangent AA, CAS; ratio-scaled DSR downsample; competitive 4-tap path; native 1:1 nearest uses `texelFetch`.
+- **`quality-hq` mode**: restored Di Zenzo / shared-tile pipeline (`edge_pass_hq.comp.spv`) via `--edge-mode quality-hq`.
+- **Edge FP16 + `textureGather`**: `edge_pass_fp16` / `edge_pass_fp32` builds; auto on capable AMD (`EDGESCALE_EDGE_FP16`).
+- **`EDGESCALE_EDGE_DIRECT`**: guarded NVIDIA STORAGE→swapchain opt-in (`auto`/`0`/`1`).
+- **Adaptive Edge mode**: under `--adaptive`, drop `quality`/`quality-hq` → `perf` before scale-down; restore on headroom.
+- Documented `EDGESCALE_EDGE_BEAUTIFY`.
+
+### Changed
+
+- `edgerun` default `EDGE_MODE` is `quality` (was `perf`).
+- F2 / Home on Edge toggles `quality` ↔ `perf` only (`nearest` / `competitive` / `quality-hq` via CLI/env/control).
+- Competitive / low-latency no longer suppresses the overlay HUD (`XFSR_HUD=0` still disables).
+
 ## [0.15.1] — 2026-11-11
 
 ### Fixed

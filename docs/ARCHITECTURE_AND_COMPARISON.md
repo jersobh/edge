@@ -82,19 +82,18 @@ When the game calls `vkQueuePresentKHR`:
 
 ### 2.3 The Edge Spatial Reconstructor Shader
 
-EdgeScale's proprietary **Edge** upscaler (`shaders/edge_pass.comp.glsl`) was designed specifically to overcome the trade-offs of legacy spatial filters:
+EdgeScale's **Edge** upscaler ships two compute pipelines:
 
-1. **Sub-Pixel Edge Tangent Reconstruction**:
-   - Computes local luminance gradients across horizontal, vertical, and diagonal axes using symmetric 12-tap stencils.
-   - Reconstructs sharp geometric edges along directional tangents, avoiding the pixelated stair-stepping typical of bilinear and bicubic upscalers.
-2. **Catmull-Rom Cubic Anti-Ringing Filter**:
-   - Standard cubic filters suffer from ringing (haloing artifacts around high-contrast edges).
-   - Edge clamps interpolated color samples against the local min/max neighborhood bounding box, eliminating undershoot and overshoot halos.
-3. **Integrated Contrast-Adaptive Sharpening (CAS)**:
-   - High-frequency edge detail is selectively amplified in the same execution wave based on local contrast thresholds. Flat areas and soft gradients are untouched to prevent noise amplification.
-4. **Zero Local Data Share (LDS) Dependency**:
-   - Unlike multi-pass spatial filters that require compute workgroup shared memory (LDS) or multi-pass ping-pong buffers (e.g., EASU followed by RCAS), Edge executes in a **single compute dispatch**.
-   - By eliminating LDS barriers, thread occupancy remains at peak levels across both AMD RDNA/Vega and NVIDIA Turing/Ampere/Ada architectures, completing in **~0.15ms** on modern GPUs.
+- **Default (zero-LDS)** — `shaders/edge_pass.comp.glsl` (`quality` / `perf` / `nearest` / `competitive`), with optional FP16 + `textureGather` variants for capable AMD GPUs (including hybrid iGPU present).
+- **Opt-in HQ** — `shaders/edge_pass_hq.comp.glsl` (`--edge-mode quality-hq`): Di Zenzo structure tensor, shared-memory source tile, edge-stop cubic, padded display-space CAS.
+
+Default `quality` path:
+
+1. **Luma Catmull-Rom + chroma bilinear** — real cubic on luminance; chroma from the 2×2 cell.
+2. **Diagonal + sub-pixel tangent AA** — blends along detected edge directions to reduce jaggies without LDS/barriers.
+3. **Anti-ringing local bounds** — clamps against the local min/max neighborhood.
+4. **Contrast-Adaptive Sharpening (CAS)** — amplifies detail where contrast allows; flat areas stay quiet.
+5. **Single-pass / zero-LDS** — one dispatch, high occupancy on weak dGPUs and hybrid present GPUs.
 
 ### 2.4 Low Latency & NVIDIA Reflex Integration
 

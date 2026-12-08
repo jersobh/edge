@@ -265,6 +265,18 @@ bool offloadEnabled() {
     return true;
 }
 
+// Dual-GPU one-way + DXVK present fences (GE-Proton 11-12+) SIGSEGVs on first present.
+// Hide / strip the extension so DXVK never enables maintenance1 fences under offload.
+bool isSwapchainMaintenance1Ext(const char* name) {
+    if (!name) return false;
+    return std::strcmp(name, "VK_EXT_swapchain_maintenance1") == 0 ||
+           std::strcmp(name, "VK_KHR_swapchain_maintenance1") == 0;
+}
+
+bool hideSwapchainMaintenance1() {
+    return offloadEnabled();
+}
+
 struct DeviceData; // forward — igpuPresentWanted reads dGPU vendor
 
 // One-way iGPU present: XFSR_IGPU_PRESENT=0 → round-trip only; =1 → one-way.
@@ -415,6 +427,7 @@ struct InstanceData {
     PFN_vkGetPhysicalDeviceSurfaceCapabilities2KHR GetPhysicalDeviceSurfaceCapabilities2KHR =
         nullptr;
     PFN_vkCreateDevice CreateDevice = nullptr;
+    PFN_vkEnumerateDeviceExtensionProperties EnumerateDeviceExtensionProperties = nullptr;
     // From CreateInstance pNext — required to create companion devices from a layer.
     PFN_vkLayerCreateDevice layerCreateDevice = nullptr;
     PFN_vkLayerDestroyDevice layerDestroyDevice = nullptr;
@@ -1144,6 +1157,10 @@ bool setupOffloadPipeline(ProxySwapchain* ps, VkSwapchainKHR oldPresentSwapchain
                 } else {
                     sci.presentMode = VK_PRESENT_MODE_IMMEDIATE_KHR;
                 }
+            } else if (igpuWsi && sci.presentMode == VK_PRESENT_MODE_FIFO_KHR) {
+                // One-way iGPU WSI: prefer MAILBOX over FIFO. FIFO image starvation under
+                // Longshot's separate NVIDIA presenter/present-gate can stall Acquire forever.
+                sci.presentMode = VK_PRESENT_MODE_MAILBOX_KHR;
             }
             sci.clipped = ps->clipped;
             sci.oldSwapchain = oldSc;
@@ -1338,11 +1355,22 @@ bool setupOffloadPipeline(ProxySwapchain* ps, VkSwapchainKHR oldPresentSwapchain
                 }
             }
             // Round-trip cannot STORAGE into the other GPU's swapchain.
-            // Direct STORAGE→WSI DEVICE_LOSTs on NVIDIA after first present — keep FSR
-            // direct off. Edge hybrid presents on AMD iGPU where STORAGE→WSI is safe.
+            // Direct STORAGE→WSI DEVICE_LOSTs on NVIDIA after first present by default.
+            // EDGESCALE_EDGE_DIRECT=auto|0|1 — auto keeps NVIDIA off; 1 opts in when STORAGE
+            // was granted; 0 forces blit path everywhere.
             const bool presentNotNvidia = presentCtx->props.vendorID != 0x10de;
+            const char* edgeDirectEnv = xfsrEnv("EDGESCALE_EDGE_DIRECT", "XFSR_EDGE_DIRECT");
+            bool allowEdgeDirectVendor = presentNotNvidia;
+            if (edgeDirectEnv && edgeDirectEnv[0]) {
+                if (edgeDirectEnv[0] == '0' || std::strcmp(edgeDirectEnv, "off") == 0)
+                    allowEdgeDirectVendor = false;
+                else if (edgeDirectEnv[0] == '1' || std::strcmp(edgeDirectEnv, "on") == 0 ||
+                         std::strcmp(edgeDirectEnv, "force") == 0)
+                    allowEdgeDirectVendor = true;
+                // auto / anything else: keep presentNotNvidia policy
+            }
             const bool wantEdgeDirect = presentHasStorage && !ps->zinkOffloadRoundtrip &&
-                                        ps->useEdge && presentNotNvidia &&
+                                        ps->useEdge && allowEdgeDirectVendor &&
                                         ps->edge.canDirectToSwapchain(ps->format);
             const bool wantFsrDirect = false && presentHasStorage && !ps->zinkOffloadRoundtrip &&
                                        ps->useFsr && ps->fsr.canDirectToSwapchain(ps->format);
@@ -1377,7 +1405,7 @@ bool setupOffloadPipeline(ProxySwapchain* ps, VkSwapchainKHR oldPresentSwapchain
                         logv("[xfsr] edge → swapchain direct (no fullscreen copy), fmt=%u "
                              "swizzleBGRA=%d mode=%s\n",
                              static_cast<unsigned>(ps->format), ps->fsrDirectSwizzleBgra ? 1 : 0,
-                             ps->edge.perfMode ? "perf" : "quality");
+                             EdgePass::modeName(ps->edge.edgeMode));
                     }
                     if (wantFsrDirect) {
                         logv("[xfsr] FSR → swapchain direct (no fullscreen copy), fmt=%u "
@@ -1634,8 +1662,30 @@ VKAPI_ATTR VkResult VKAPI_CALL xfsr_CreateInstance(const VkInstanceCreateInfo* p
 
     auto create =
         reinterpret_cast<PFN_vkCreateInstance>(gipa(VK_NULL_HANDLE, "vkCreateInstance"));
+    if (!create || create == &xfsr_CreateInstance) {
+        std::fprintf(stderr,
+                     "[edgescale] CreateInstance: next trampoline missing/self "
+                     "(duplicate ENABLE_XFSR+ENABLE_EDGESCALE?). Aborting layer setup.\n");
+        return VK_ERROR_INITIALIZATION_FAILED;
+    }
     VkResult r = create(pCreateInfo, pAllocator, pInstance);
     if (r != VK_SUCCESS) return r;
+
+    // Same .so listed twice (EdgeScale + XFSR manifests): the inner insertion already
+    // registered this VkInstance. Do not overwrite InstanceData or re-volkLoad — that
+    // made next procs point at ourselves and hung Hookshot on a black window.
+    {
+        std::lock_guard<std::mutex> lock(g_mu);
+        if (g_instances.find(keyOf(*pInstance)) != g_instances.end()) {
+            static std::atomic<int> loggedDup{0};
+            if (loggedDup.fetch_add(1) == 0) {
+                std::fprintf(stderr,
+                             "[edgescale] duplicate layer insert ignored (enable only "
+                             "ENABLE_EDGESCALE or ENABLE_XFSR, not both)\n");
+            }
+            return VK_SUCCESS;
+        }
+    }
 
     auto* id = new InstanceData();
     id->instance = *pInstance;
@@ -1692,6 +1742,9 @@ VKAPI_ATTR VkResult VKAPI_CALL xfsr_CreateInstance(const VkInstanceCreateInfo* p
         getInstProc<PFN_vkGetPhysicalDeviceSurfaceCapabilities2KHR>(
             id, "vkGetPhysicalDeviceSurfaceCapabilities2KHR");
     id->CreateDevice = getInstProc<PFN_vkCreateDevice>(id, "vkCreateDevice");
+    id->EnumerateDeviceExtensionProperties =
+        getInstProc<PFN_vkEnumerateDeviceExtensionProperties>(
+            id, "vkEnumerateDeviceExtensionProperties");
 
     {
         std::lock_guard<std::mutex> lock(g_mu);
@@ -1720,6 +1773,11 @@ VKAPI_ATTR VkResult VKAPI_CALL xfsr_CreateInstance(const VkInstanceCreateInfo* p
     return VK_SUCCESS;
 }
 
+void registerPhysicalDevices(InstanceData* id, const VkPhysicalDevice* devices, uint32_t count);
+void unregisterInstancePhysicalDevices(InstanceData* id);
+InstanceData* instanceForPhysicalDevice(VkPhysicalDevice physicalDevice);
+InstanceData* anyInstance();
+
 VKAPI_ATTR void VKAPI_CALL xfsr_DestroyInstance(VkInstance instance,
                                                 const VkAllocationCallbacks* pAllocator) {
     InstanceData* id = nullptr;
@@ -1729,6 +1787,7 @@ VKAPI_ATTR void VKAPI_CALL xfsr_DestroyInstance(VkInstance instance,
         if (it != g_instances.end()) {
             id = it->second;
             g_instances.erase(it);
+            unregisterInstancePhysicalDevices(id);
         }
     }
     if (id) {
@@ -1749,6 +1808,20 @@ void applyCapsShrink(InstanceData* id, VkPhysicalDevice physicalDevice,
         id->realW = cw;
         id->realH = ch;
         id->realFromSurface = true;
+        // Moving fullscreen between 16:9 and 16:10 panels: follow the real
+        // surface aspect instead of a stale XFSR_DISPLAY_EXTENT seed.
+        if (id->hintW > 0 && id->hintH > 0) {
+            const int64_t cross = static_cast<int64_t>(cw) * static_cast<int64_t>(id->hintH) -
+                                  static_cast<int64_t>(ch) * static_cast<int64_t>(id->hintW);
+            const int64_t tol = static_cast<int64_t>(std::max(cw, id->hintW)) / 50; // ~2%
+            if (cross > tol || cross < -tol) {
+                id->hintW = cw;
+                id->hintH = ch;
+            }
+        } else {
+            id->hintW = cw;
+            id->hintH = ch;
+        }
     }
 
     // Caps shrink on any GPU — CoD4/Proton often selects the iGPU (discrete=0).
@@ -1770,6 +1843,20 @@ void applyCapsShrink(InstanceData* id, VkPhysicalDevice physicalDevice,
 
     uint32_t rw = 0, rh = 0;
     computeRenderSize(winW, winH, id->scale, &rw, &rh);
+    // D3D9 / older engines (e.g. CoD4) refuse modes below 640x480.
+    // Never shrink a >=640x480 surface below 640x480 via caps-shrink.
+    if (winW >= 640u && winH >= 480u && (rw < 640u || rh < 480u)) {
+        if (winW == 640u && winH == 480u) {
+            rw = 640u;
+            rh = 480u;
+        } else {
+            const float sW = static_cast<float>(rw) / 640.f;
+            const float sH = static_cast<float>(rh) / 480.f;
+            const float up = 1.f / std::min(sW, sH);
+            rw = std::min(winW, std::max(640u, static_cast<uint32_t>(rw * up + 0.5f)));
+            rh = std::min(winH, std::max(480u, static_cast<uint32_t>(rh * up + 0.5f)));
+        }
+    }
     caps->currentExtent = {rw, rh};
     caps->minImageExtent.width = std::min(caps->minImageExtent.width, rw);
     caps->minImageExtent.height = std::min(caps->minImageExtent.height, rh);
@@ -1797,6 +1884,36 @@ void applyCapsShrink(InstanceData* id, VkPhysicalDevice physicalDevice,
 
 InstanceData* anyInstance() {
     std::lock_guard<std::mutex> lock(g_mu);
+    return g_instances.empty() ? nullptr : g_instances.begin()->second;
+}
+
+// Physical-device commands have no VkInstance argument. After FSR3/NGX/etc. create a
+// second instance, g_instances.begin() is arbitrary — calling the wrong instance's
+// next trampoline with another instance's VkPhysicalDevice SIGSEGVs in the loader
+// (Hookshot Play: crash in GetPhysicalDeviceMemoryProperties after image-pool init).
+void registerPhysicalDevices(InstanceData* id, const VkPhysicalDevice* devices, uint32_t count) {
+    if (!id || !devices || count == 0) return;
+    std::lock_guard<std::mutex> lock(g_mu);
+    for (uint32_t i = 0; i < count; ++i) {
+        if (devices[i] != VK_NULL_HANDLE)
+            g_physToInstance[keyOf(devices[i])] = id;
+    }
+}
+
+void unregisterInstancePhysicalDevices(InstanceData* id) {
+    if (!id) return;
+    for (auto it = g_physToInstance.begin(); it != g_physToInstance.end();) {
+        if (it->second == id) it = g_physToInstance.erase(it);
+        else ++it;
+    }
+}
+
+InstanceData* instanceForPhysicalDevice(VkPhysicalDevice physicalDevice) {
+    std::lock_guard<std::mutex> lock(g_mu);
+    if (physicalDevice != VK_NULL_HANDLE) {
+        auto it = g_physToInstance.find(keyOf(physicalDevice));
+        if (it != g_physToInstance.end() && it->second) return it->second;
+    }
     return g_instances.empty() ? nullptr : g_instances.begin()->second;
 }
 
@@ -1846,6 +1963,8 @@ VKAPI_ATTR VkResult VKAPI_CALL xfsr_EnumeratePhysicalDevices(
     std::stable_sort(all.begin(), all.end(), [&](VkPhysicalDevice a, VkPhysicalDevice b) {
         return rankOf(a) < rankOf(b);
     });
+
+    registerPhysicalDevices(id, all.data(), static_cast<uint32_t>(all.size()));
 
     const uint32_t cap = *pPhysicalDeviceCount;
     const uint32_t toCopy = std::min(cap, total);
@@ -1905,6 +2024,17 @@ VKAPI_ATTR VkResult VKAPI_CALL xfsr_EnumeratePhysicalDeviceGroups(
                          return rankOf(a) < rankOf(b);
                      });
 
+    {
+        std::vector<VkPhysicalDevice> flat;
+        for (const auto& g : all) {
+            for (uint32_t i = 0; i < g.physicalDeviceCount; ++i) {
+                if (g.physicalDevices[i] != VK_NULL_HANDLE)
+                    flat.push_back(g.physicalDevices[i]);
+            }
+        }
+        registerPhysicalDevices(id, flat.data(), static_cast<uint32_t>(flat.size()));
+    }
+
     const uint32_t cap = *pPhysicalDeviceGroupCount;
     const uint32_t toCopy = std::min(cap, total);
     for (uint32_t i = 0; i < toCopy; ++i) pPhysicalDeviceGroupProperties[i] = all[i];
@@ -1915,7 +2045,7 @@ VKAPI_ATTR VkResult VKAPI_CALL xfsr_EnumeratePhysicalDeviceGroups(
 VKAPI_ATTR VkResult VKAPI_CALL xfsr_GetPhysicalDeviceSurfaceCapabilitiesKHR(
     VkPhysicalDevice physicalDevice, VkSurfaceKHR surface,
     VkSurfaceCapabilitiesKHR* pSurfaceCapabilities) {
-    InstanceData* id = anyInstance();
+    InstanceData* id = instanceForPhysicalDevice(physicalDevice);
     if (!id || !id->GetPhysicalDeviceSurfaceCapabilitiesKHR)
         return VK_ERROR_INITIALIZATION_FAILED;
 
@@ -1929,7 +2059,7 @@ VKAPI_ATTR VkResult VKAPI_CALL xfsr_GetPhysicalDeviceSurfaceCapabilitiesKHR(
 VKAPI_ATTR VkResult VKAPI_CALL xfsr_GetPhysicalDeviceSurfaceCapabilities2KHR(
     VkPhysicalDevice physicalDevice, const VkPhysicalDeviceSurfaceInfo2KHR* pSurfaceInfo,
     VkSurfaceCapabilities2KHR* pSurfaceCapabilities) {
-    InstanceData* id = anyInstance();
+    InstanceData* id = instanceForPhysicalDevice(physicalDevice);
     if (!id) return VK_ERROR_INITIALIZATION_FAILED;
     if (!id->GetPhysicalDeviceSurfaceCapabilities2KHR) {
         // Fallback: some ICDs only expose the v1 entry.
@@ -1958,6 +2088,12 @@ typedef struct VkPhysicalDeviceMemoryBudgetPropertiesEXT {
 #endif
 
 uint64_t getSpoofedVramBytes() {
+    // Runtime VRAM pressure suspends spoof/spill so thrashing does not continue.
+    // EDGESCALE_SPOOF_VRAM_FORCE=1 keeps spoof active anyway.
+    const char* force = xfsrEnv("EDGESCALE_SPOOF_VRAM_FORCE", "XFSR_SPOOF_VRAM_FORCE");
+    const bool forceOn = force && force[0] && force[0] != '0';
+    if (!forceOn && xfsr_ctrl::vramSpoofSuspended()) return 0;
+
     static int s_cached = -1;
     static uint64_t s_bytes = 0;
     if (s_cached >= 0) return s_bytes;
@@ -2022,7 +2158,7 @@ void spoofMemoryProperties(VkPhysicalDeviceMemoryProperties* pProps) {
 
 VKAPI_ATTR void VKAPI_CALL xfsr_GetPhysicalDeviceMemoryProperties(
     VkPhysicalDevice physicalDevice, VkPhysicalDeviceMemoryProperties* pMemoryProperties) {
-    InstanceData* id = anyInstance();
+    InstanceData* id = instanceForPhysicalDevice(physicalDevice);
     if (id && id->GetPhysicalDeviceMemoryProperties) {
         id->GetPhysicalDeviceMemoryProperties(physicalDevice, pMemoryProperties);
     }
@@ -2033,7 +2169,7 @@ VKAPI_ATTR void VKAPI_CALL xfsr_GetPhysicalDeviceMemoryProperties(
 
 VKAPI_ATTR void VKAPI_CALL xfsr_GetPhysicalDeviceMemoryProperties2(
     VkPhysicalDevice physicalDevice, VkPhysicalDeviceMemoryProperties2* pMemoryProperties) {
-    InstanceData* id = anyInstance();
+    InstanceData* id = instanceForPhysicalDevice(physicalDevice);
     if (id && id->GetPhysicalDeviceMemoryProperties2) {
         id->GetPhysicalDeviceMemoryProperties2(physicalDevice, pMemoryProperties);
     } else if (id && id->GetPhysicalDeviceMemoryProperties) {
@@ -2065,15 +2201,57 @@ VKAPI_ATTR void VKAPI_CALL xfsr_GetPhysicalDeviceMemoryProperties2(
     }
 }
 
+VKAPI_ATTR VkResult VKAPI_CALL xfsr_EnumerateDeviceExtensionProperties(
+    VkPhysicalDevice physicalDevice, const char* pLayerName, uint32_t* pPropertyCount,
+    VkExtensionProperties* pProperties) {
+    InstanceData* id = instanceForPhysicalDevice(physicalDevice);
+    PFN_vkEnumerateDeviceExtensionProperties next = nullptr;
+    if (id && id->EnumerateDeviceExtensionProperties)
+        next = id->EnumerateDeviceExtensionProperties;
+    else if (id && id->gipa)
+        next = reinterpret_cast<PFN_vkEnumerateDeviceExtensionProperties>(
+            id->gipa(id->instance, "vkEnumerateDeviceExtensionProperties"));
+    if (!next) return VK_ERROR_INITIALIZATION_FAILED;
+
+    // Layer-specific queries pass through unchanged.
+    if (pLayerName && pLayerName[0] != '\0')
+        return next(physicalDevice, pLayerName, pPropertyCount, pProperties);
+
+    if (!hideSwapchainMaintenance1() || !pPropertyCount)
+        return next(physicalDevice, pLayerName, pPropertyCount, pProperties);
+
+    uint32_t count = 0;
+    VkResult r = next(physicalDevice, nullptr, &count, nullptr);
+    if (r != VK_SUCCESS) return r;
+    std::vector<VkExtensionProperties> all(count);
+    if (count) {
+        r = next(physicalDevice, nullptr, &count, all.data());
+        if (r != VK_SUCCESS) return r;
+    }
+    std::vector<VkExtensionProperties> filtered;
+    filtered.reserve(count);
+    for (const auto& e : all) {
+        if (isSwapchainMaintenance1Ext(e.extensionName)) continue;
+        filtered.push_back(e);
+    }
+
+    if (!pProperties) {
+        *pPropertyCount = static_cast<uint32_t>(filtered.size());
+        return VK_SUCCESS;
+    }
+    const uint32_t want = *pPropertyCount;
+    const uint32_t have = static_cast<uint32_t>(filtered.size());
+    const uint32_t n = want < have ? want : have;
+    for (uint32_t i = 0; i < n; ++i) pProperties[i] = filtered[i];
+    *pPropertyCount = n;
+    return (n < have) ? VK_INCOMPLETE : VK_SUCCESS;
+}
+
 VKAPI_ATTR VkResult VKAPI_CALL xfsr_CreateDevice(VkPhysicalDevice physicalDevice,
                                                  const VkDeviceCreateInfo* pCreateInfo,
                                                  const VkAllocationCallbacks* pAllocator,
                                                  VkDevice* pDevice) {
-    InstanceData* idEarly = nullptr;
-    {
-        std::lock_guard<std::mutex> lock(g_mu);
-        if (!g_instances.empty()) idEarly = g_instances.begin()->second;
-    }
+    InstanceData* idEarly = instanceForPhysicalDevice(physicalDevice);
     if (g_bypassCreateDevice) {
         if (!idEarly || !idEarly->CreateDevice) return VK_ERROR_INITIALIZATION_FAILED;
         return idEarly->CreateDevice(physicalDevice, pCreateInfo, pAllocator, pDevice);
@@ -2093,10 +2271,9 @@ VKAPI_ATTR VkResult VKAPI_CALL xfsr_CreateDevice(VkPhysicalDevice physicalDevice
     PFN_vkGetDeviceProcAddr gdpa = layerCreateInfo->u.pLayerInfo->pfnNextGetDeviceProcAddr;
     layerCreateInfo->u.pLayerInfo = layerCreateInfo->u.pLayerInfo->pNext;
 
-    InstanceData* id = nullptr;
-    {
-        std::lock_guard<std::mutex> lock(g_mu);
-        if (!g_instances.empty()) id = g_instances.begin()->second;
+    InstanceData* id = instanceForPhysicalDevice(physicalDevice);
+    if (physicalDevice != VK_NULL_HANDLE && id) {
+        registerPhysicalDevices(id, &physicalDevice, 1);
     }
 
     auto create = reinterpret_cast<PFN_vkCreateDevice>(gipa(VK_NULL_HANDLE, "vkCreateDevice"));
@@ -2109,50 +2286,69 @@ VKAPI_ATTR VkResult VKAPI_CALL xfsr_CreateDevice(VkPhysicalDevice physicalDevice
     // offload (CreateDevice already happened with offload=0 otherwise).
     const bool wantXferExts =
         propsEarly.deviceType == VK_PHYSICAL_DEVICE_TYPE_DISCRETE_GPU && fsrEnabled();
+    const bool stripMaint1 = hideSwapchainMaintenance1();
 
     VkDeviceCreateInfo ci = *pCreateInfo;
     std::vector<const char*> extPtrs;
     std::vector<std::string> newlyInjected;
-    if (wantXferExts && pCreateInfo) {
-        for (uint32_t i = 0; i < pCreateInfo->enabledExtensionCount; ++i)
-            extPtrs.push_back(pCreateInfo->ppEnabledExtensionNames[i]);
-
-        auto alreadyEnabled = [&](const char* name) {
-            for (const char* e : extPtrs) {
-                if (std::strcmp(e, name) == 0) return true;
-            }
-            return false;
-        };
-        auto availHas = [&](const char* name, const std::vector<VkExtensionProperties>& avail) {
-            for (const auto& e : avail) {
-                if (std::strcmp(e.extensionName, name) == 0) return true;
-            }
-            return false;
-        };
-
-        uint32_t extCount = 0;
-        vkEnumerateDeviceExtensionProperties(physicalDevice, nullptr, &extCount, nullptr);
-        std::vector<VkExtensionProperties> avail(extCount);
-        if (extCount)
-            vkEnumerateDeviceExtensionProperties(physicalDevice, nullptr, &extCount, avail.data());
-
-        const char* candidates[] = {
-            VK_EXT_EXTERNAL_MEMORY_HOST_EXTENSION_NAME,
-            VK_KHR_EXTERNAL_MEMORY_FD_EXTENSION_NAME,
-            VK_EXT_EXTERNAL_MEMORY_DMA_BUF_EXTENSION_NAME,
-        };
-        for (const char* name : candidates) {
-            if (alreadyEnabled(name) || !availHas(name, avail)) continue;
-            // dma_buf requires external_memory_fd
-            if (std::strcmp(name, VK_EXT_EXTERNAL_MEMORY_DMA_BUF_EXTENSION_NAME) == 0 &&
-                !alreadyEnabled(VK_KHR_EXTERNAL_MEMORY_FD_EXTENSION_NAME) &&
-                !availHas(VK_KHR_EXTERNAL_MEMORY_FD_EXTENSION_NAME, avail)) {
+    bool rewrittenExts = false;
+    if (pCreateInfo && (wantXferExts || stripMaint1)) {
+        for (uint32_t i = 0; i < pCreateInfo->enabledExtensionCount; ++i) {
+            const char* name = pCreateInfo->ppEnabledExtensionNames[i];
+            if (stripMaint1 && isSwapchainMaintenance1Ext(name)) {
+                static bool loggedStrip = false;
+                if (!loggedStrip) {
+                    loggedStrip = true;
+                    std::fprintf(stderr,
+                                 "[xfsr] stripping %s from CreateDevice (offload dual-GPU)\n",
+                                 name);
+                }
+                rewrittenExts = true;
                 continue;
             }
             extPtrs.push_back(name);
-            newlyInjected.emplace_back(name);
         }
-        if (!newlyInjected.empty()) {
+
+        if (wantXferExts) {
+            auto alreadyEnabled = [&](const char* name) {
+                for (const char* e : extPtrs) {
+                    if (std::strcmp(e, name) == 0) return true;
+                }
+                return false;
+            };
+            auto availHas = [&](const char* name, const std::vector<VkExtensionProperties>& avail) {
+                for (const auto& e : avail) {
+                    if (std::strcmp(e.extensionName, name) == 0) return true;
+                }
+                return false;
+            };
+
+            uint32_t extCount = 0;
+            vkEnumerateDeviceExtensionProperties(physicalDevice, nullptr, &extCount, nullptr);
+            std::vector<VkExtensionProperties> avail(extCount);
+            if (extCount)
+                vkEnumerateDeviceExtensionProperties(physicalDevice, nullptr, &extCount,
+                                                     avail.data());
+
+            const char* candidates[] = {
+                VK_EXT_EXTERNAL_MEMORY_HOST_EXTENSION_NAME,
+                VK_KHR_EXTERNAL_MEMORY_FD_EXTENSION_NAME,
+                VK_EXT_EXTERNAL_MEMORY_DMA_BUF_EXTENSION_NAME,
+            };
+            for (const char* name : candidates) {
+                if (alreadyEnabled(name) || !availHas(name, avail)) continue;
+                // dma_buf requires external_memory_fd
+                if (std::strcmp(name, VK_EXT_EXTERNAL_MEMORY_DMA_BUF_EXTENSION_NAME) == 0 &&
+                    !alreadyEnabled(VK_KHR_EXTERNAL_MEMORY_FD_EXTENSION_NAME) &&
+                    !availHas(VK_KHR_EXTERNAL_MEMORY_FD_EXTENSION_NAME, avail)) {
+                    continue;
+                }
+                extPtrs.push_back(name);
+                newlyInjected.emplace_back(name);
+                rewrittenExts = true;
+            }
+        }
+        if (rewrittenExts) {
             ci.enabledExtensionCount = static_cast<uint32_t>(extPtrs.size());
             ci.ppEnabledExtensionNames = extPtrs.data();
         }
@@ -2162,8 +2358,23 @@ VKAPI_ATTR VkResult VKAPI_CALL xfsr_CreateDevice(VkPhysicalDevice physicalDevice
     if (r != VK_SUCCESS && !newlyInjected.empty()) {
         logv("[xfsr] CreateDevice with transfer exts failed (%d); retrying without\n",
              static_cast<int>(r));
-        r = create(physicalDevice, pCreateInfo, pAllocator, pDevice);
-        newlyInjected.clear();
+        // Keep maintenance1 strip on retry — only drop the injected transfer exts.
+        if (stripMaint1 && rewrittenExts) {
+            extPtrs.clear();
+            newlyInjected.clear();
+            for (uint32_t i = 0; i < pCreateInfo->enabledExtensionCount; ++i) {
+                const char* name = pCreateInfo->ppEnabledExtensionNames[i];
+                if (isSwapchainMaintenance1Ext(name)) continue;
+                extPtrs.push_back(name);
+            }
+            ci = *pCreateInfo;
+            ci.enabledExtensionCount = static_cast<uint32_t>(extPtrs.size());
+            ci.ppEnabledExtensionNames = extPtrs.data();
+            r = create(physicalDevice, &ci, pAllocator, pDevice);
+        } else {
+            r = create(physicalDevice, pCreateInfo, pAllocator, pDevice);
+            newlyInjected.clear();
+        }
     }
     if (r != VK_SUCCESS) return r;
 
@@ -2476,6 +2687,19 @@ bool queryTrueSurfaceExtent(DeviceData* dd, VkSurfaceKHR surface, uint32_t* outW
     id->realW = w;
     id->realH = h;
     id->realFromSurface = true;
+    // Keep display hint aspect in sync when the window moves between panels.
+    if (id->hintW > 0 && id->hintH > 0) {
+        const int64_t cross = static_cast<int64_t>(w) * static_cast<int64_t>(id->hintH) -
+                              static_cast<int64_t>(h) * static_cast<int64_t>(id->hintW);
+        const int64_t tol = static_cast<int64_t>(std::max(w, id->hintW)) / 50;
+        if (cross > tol || cross < -tol) {
+            id->hintW = w;
+            id->hintH = h;
+        }
+    } else {
+        id->hintW = w;
+        id->hintH = h;
+    }
     *outW = w;
     *outH = h;
     return true;
@@ -2483,14 +2707,17 @@ bool queryTrueSurfaceExtent(DeviceData* dd, VkSurfaceKHR surface, uint32_t* outW
 
 // XFSR_DISPLAY_EXTENT / OUTPUT_* — used when the app creates a near-fullscreen swapchain
 // on Wayland (UINT_MAX currentExtent) so force-scale still knows the target present size.
-// Re-read env: the GL shim may set XFSR_DISPLAY_* from wl_egl_window before shrink.
+// Re-read env only until a concrete surface extent is known — otherwise a stale
+// seed (e.g. 1920x1200) keeps winning after the window moves to a 16:9 panel.
 bool displayExtentHint(InstanceData* id, uint32_t* outW, uint32_t* outH) {
     if (!id || !outW || !outH) return false;
-    uint32_t ew = 0, eh = 0;
-    applyDisplayExtentHint(&ew, &eh);
-    if (ew > 0 && eh > 0) {
-        id->hintW = ew;
-        id->hintH = eh;
+    if (!id->realFromSurface) {
+        uint32_t ew = 0, eh = 0;
+        applyDisplayExtentHint(&ew, &eh);
+        if (ew > 0 && eh > 0) {
+            id->hintW = ew;
+            id->hintH = eh;
+        }
     }
     if (id->hintW > 0 && id->hintH > 0) {
         *outW = id->hintW;
@@ -2539,12 +2766,8 @@ VkResult createSwapchainPassthrough(DeviceData* dd, const VkSwapchainCreateInfoK
     }
     // F10 overlay blits onto the WSI — needs TRANSFER_DST (bench only requests color).
     // Adopt early so exclusive-fullscreen identity (CoD/DXVK) can still draw the strip.
-    // In competitive / low-latency mode, avoid injecting TRANSFER_DST so the driver can
-    // preserve optimal direct scanout / flipping without layer overhead.
-    const char* llEnv = xfsrEnv("EDGESCALE_LOW_LATENCY", "XFSR_LOW_LATENCY");
-    const char* compEnv = xfsrEnv("EDGESCALE_COMPETITIVE", "XFSR_COMPETITIVE");
-    const bool isComp = (llEnv && llEnv[0] != '0') || (compEnv && compEnv[0] != '0');
-    const bool wantHud = xfsr_ctrl::enabled() && !isComp;
+    // Competitive / low-latency no longer suppresses HUD; set XFSR_HUD=0 for max scanout.
+    const bool wantHud = xfsr_ctrl::enabled();
     if (wantHud) (void)ensureDgpuAdopted(dd);
     const VkImageUsageFlags usageWithDst = ci.imageUsage | VK_IMAGE_USAGE_TRANSFER_DST_BIT;
     bool gotDst = false;
@@ -2994,6 +3217,10 @@ VKAPI_ATTR VkResult VKAPI_CALL xfsr_CreateSwapchainKHR(VkDevice device,
         surfH = dd->inst->realH;
         haveSurf = true;
     }
+    if (haveSurf && dd->inst && dd->inst->realFromSurface &&
+        (surfW != dd->inst->realW || surfH != dd->inst->realH)) {
+        dd->inst->waylandShrinkKick = false;
+    }
     if (haveSurf && (appW < surfW || appH < surfH)) {
         // App requested a swapchain smaller than the window/surface (e.g. in-game
         // resolution 950x600 or caps-honored shrink) — upscale to true window extent.
@@ -3157,12 +3384,16 @@ VKAPI_ATTR VkResult VKAPI_CALL xfsr_CreateSwapchainKHR(VkDevice device,
         }
     }
 
-    // Identity: render == display. Perform one shrink-kick if caps were not yet shrunk;
-    // otherwise keep the proxy active when offload or FSR/Edge is enabled so iGPU offload
-    // and sharpening still run on titles that create native-sized swapchains.
+    // Identity: render == display. Perform one shrink-kick if caps were not yet shrunk.
+    // Never stand up a 1:1 dual-GPU/Edge proxy for DXVK native-sized swapchains — CoD4
+    // (and other D3D9 titles) SIGSEGV on the first maintenance1 present after GE-Proton
+    // 11-12. Passthrough until the app honors caps shrink or picks a lower in-game res.
     if (ps->renderW == ps->displayW && ps->renderH == ps->displayH) {
-        const bool kickShrink = dd->inst && (dd->inst->scale < 0.99f || dd->inst->scale >= 1.01f) &&
-                                capsShrinkEnabled() &&
+        // Only kick when we are asking for a *smaller* render (upscale presets).
+        // DSR (scale < 1): DXVK creates at the window size; kicking then building an
+        // identity proxy under scale=0.5 is the same fatal path.
+        const bool wantUpscaleKick = dd->inst && dd->inst->scale >= 1.01f;
+        const bool kickShrink = dd->inst && wantUpscaleKick && capsShrinkEnabled() &&
                                 !dd->inst->waylandShrinkKick && appW > 0 && appH > 0 &&
                                 (zinkActive() || !haveSurf ||
                                  (haveSurf && appW >= surfW && appH >= surfH));
@@ -3189,18 +3420,31 @@ VKAPI_ATTR VkResult VKAPI_CALL xfsr_CreateSwapchainKHR(VkDevice device,
             }
             return pr;
         }
-        // Also bypass when caps_shrink=0 (in-game res titles) — 1:1 offload proxy is
-        // unnecessary and has aborted RE Village during one-way setup.
-        if ((!offloadEnabled() && !fsrEnabled()) || !capsShrinkEnabled()) {
+        // Always bypass 1:1 proxies (no work to do). Upscale/DSR arms when the app
+        // creates a non-identity extent (caps shrink, forced r_mode, or in-game res).
+        const char* why =
+            (dd->inst && dd->inst->scale < 0.99f)     ? " dsr"
+            : (dd->inst && dd->inst->waylandShrinkKick) ? " after shrink-kick"
+            : !capsShrinkEnabled()                     ? " caps_shrink=0"
+                                                       : " native";
+        std::fprintf(stderr,
+                     "[xfsr] identity present (render==display %ux%u)%s — bypass proxy\n",
+                     ps->renderW, ps->renderH, why);
+        // CoD4 classic trap: 1440x1080 is 4:3 "widescreen". With DSR/upscale tgt≠1 the
+        // game ignored custom r_mode — operator must relaunch so edgerun can re-force.
+        if (dd->inst && std::fabs(dd->inst->scale - 1.f) > 0.05f &&
+            ((ps->renderW == 1440 && ps->renderH == 1080) ||
+             (ps->renderW == 1280 && ps->renderH == 960))) {
             std::fprintf(stderr,
-                         "[xfsr] identity present (render==display %ux%u)%s — bypass proxy\n",
-                         ps->renderW, ps->renderH,
-                         !capsShrinkEnabled() ? " caps_shrink=0" : "");
-            xfsr_ctrl::publishPresentStatus("identity", ps->renderW, ps->renderH, ps->displayW,
-                                            ps->displayH, 0);
-            delete ps;
-            return createSwapchainPassthrough(dd, pCreateInfo, pAllocator, pSwapchain);
+                         "[edgescale] warning: %ux%u is a 4:3 IW3 mode while scale tgt=%.2f — "
+                         "expect PASSTHROUGH; force r_mode -1 + panel-aspect custom size "
+                         "(edgerun CoD4 path)\n",
+                         ps->renderW, ps->renderH, dd->inst->scale);
         }
+        xfsr_ctrl::publishPresentStatus("identity", ps->renderW, ps->renderH, ps->displayW,
+                                        ps->displayH, 0);
+        delete ps;
+        return createSwapchainPassthrough(dd, pCreateInfo, pAllocator, pSwapchain);
     }
 
     const VkSwapchainKHR oldApp = pCreateInfo->oldSwapchain;
@@ -3759,6 +4003,24 @@ VKAPI_ATTR VkResult VKAPI_CALL xfsr_QueuePresentKHR(VkQueue queue,
         }
     }
 
+    // DXVK waits on maintenance1 present fences after QueuePresent returns. Any early
+    // SUCCESS path that skips the proxy submit must still signal them or the title exits.
+    auto signalAppPresentFences = [&](DeviceData* fenceDd) {
+        if (!fenceDd || appPresentFences.empty() || !fenceDd->dgpuReady) return;
+        fenceDd->dgpu.loadDispatch();
+        auto& dvk = fenceDd->dgpu.vk;
+        if (!dvk.QueueSubmit || !fenceDd->dgpu.graphicsQueue) return;
+        std::lock_guard<std::recursive_mutex> qlock(g_queueSubmitMu);
+        for (VkFence af : appPresentFences) {
+            if (af == VK_NULL_HANDLE) continue;
+            if (dvk.GetFenceStatus && dvk.GetFenceStatus(fenceDd->dgpu.device, af) == VK_SUCCESS &&
+                dvk.ResetFences)
+                dvk.ResetFences(fenceDd->dgpu.device, 1, &af);
+            VkSubmitInfo mark{VK_STRUCTURE_TYPE_SUBMIT_INFO};
+            dvk.QueueSubmit(fenceDd->dgpu.graphicsQueue, 1, &mark, af);
+        }
+    };
+
     // Hotkeys / control file even on identity (no proxy) so preset can take effect
     // on the next CreateSwapchain.
     xfsr_ctrl::Snapshot ctrl{};
@@ -3816,14 +4078,10 @@ VKAPI_ATTR VkResult VKAPI_CALL xfsr_QueuePresentKHR(VkQueue queue,
                 return VK_ERROR_OUT_OF_DATE_KHR;
             }
         }
-        // Identity / passthrough: only draw F10 overlay if not in competitive mode!
-        // In competitive / esports mode, avoid any injected submit, barrier, or semaphore wait.
-        const bool isComp = (ctrl.edgeMode == 3) ||
-                            ((xfsrEnv("EDGESCALE_COMPETITIVE", "XFSR_COMPETITIVE") != nullptr) &&
-                             xfsrEnv("EDGESCALE_COMPETITIVE", "XFSR_COMPETITIVE")[0] != '0') ||
-                            ((xfsrEnv("EDGESCALE_LOW_LATENCY", "XFSR_LOW_LATENCY") != nullptr) &&
-                             xfsrEnv("EDGESCALE_LOW_LATENCY", "XFSR_LOW_LATENCY")[0] != '0');
-        if (!isComp && dd && xfsr_ctrl::enabled() && ctrl.showOverlay && ctrl.status[0]) {
+        // Identity / passthrough HUD — including competitive / low-latency (no longer suppressed).
+        const bool wantIdentityHud =
+            dd && xfsr_ctrl::enabled() && ctrl.showOverlay && ctrl.status[0];
+        if (wantIdentityHud) {
             VkResult opr = VK_SUCCESS;
             if (queuePresentWithOverlay(dd, queue, pPresentInfo, ctrl.status, &opr)) return opr;
         }
@@ -4027,33 +4285,67 @@ VKAPI_ATTR VkResult VKAPI_CALL xfsr_QueuePresentKHR(VkQueue queue,
         // Wait only — reset the submit fence immediately before QueueSubmit. Resetting
         // appImgFence then bailing on OUT_OF_DATE left it unsignaled → fake acquire
         // WaitForFences(UINT64_MAX) freezes the app (seen on glmark2 after SUBOPTIMAL).
+        // One-way (opaque iGPU WSI): never wait forever — a stalled Vega FIFO present
+        // freezes the host thread while Longshot's NVIDIA present-gate times out.
+        constexpr uint64_t kPresentFenceTimeoutNs = 1000000000ull; // 1s
+        const bool oneWayPresent = presentsOnIgpu(ps);
+        const uint64_t fenceTimeoutNs =
+            (oneWayPresent || appOwnsRealWsi(ps)) ? kPresentFenceTimeoutNs : UINT64_MAX;
+        auto waitFenceOrBail = [&](VkDevice waitDev, PFN_vkWaitForFences waitFn, VkFence f,
+                                   const char* what) -> VkResult {
+            if (!f || !waitFn) return VK_SUCCESS;
+            VkResult wr = waitFn(waitDev, 1, &f, VK_TRUE, fenceTimeoutNs);
+            if (wr == VK_TIMEOUT) {
+                static bool loggedFenceTo = false;
+                if (!loggedFenceTo) {
+                    loggedFenceTo = true;
+                    std::fprintf(stderr,
+                                 "[xfsr] %s timed out — OUT_OF_DATE%s\n", what,
+                                 oneWayPresent ? " (one-way → round-trip)" : "");
+                }
+                if (oneWayPresent && !dd->forceRoundTripOffload) {
+                    dd->forceRoundTripOffload = true;
+                }
+                signalAppPresentFences(dd);
+                return VK_ERROR_OUT_OF_DATE_KHR;
+            }
+            if (wr != VK_SUCCESS) {
+                vkCheck(wr, what);
+            }
+            return wr;
+        };
         dd->dgpu.loadDispatch();
         auto& dgpuVk = dd->dgpu.vk;
         if (presentCtx.device != dd->dgpu.device && fence) {
-            vkCheck(pd.WaitForFences(presentCtx.device, 1, &fence, VK_TRUE, UINT64_MAX),
-                    "wait igpu present cmd");
+            VkResult wr =
+                waitFenceOrBail(presentCtx.device, pd.WaitForFences, fence, "wait igpu present cmd");
+            if (wr == VK_ERROR_OUT_OF_DATE_KHR) return wr;
         }
         VkFence slotWait = ps->lastCmdFence[slot] ? ps->lastCmdFence[slot] : fence;
         if (slotWait) {
             if (ps->lastCmdFence[slot]) {
-                vkCheck(dgpuVk.WaitForFences(dd->dgpu.device, 1, &slotWait, VK_TRUE, UINT64_MAX),
-                        "wait cmd slot");
+                VkResult wr = waitFenceOrBail(dd->dgpu.device, dgpuVk.WaitForFences, slotWait,
+                                              "wait cmd slot");
+                if (wr == VK_ERROR_OUT_OF_DATE_KHR) return wr;
             } else if (presentCtx.device == dd->dgpu.device) {
-                vkCheck(pd.WaitForFences(presentCtx.device, 1, &slotWait, VK_TRUE, UINT64_MAX),
-                        "wait");
+                VkResult wr =
+                    waitFenceOrBail(presentCtx.device, pd.WaitForFences, slotWait, "wait");
+                if (wr == VK_ERROR_OUT_OF_DATE_KHR) return wr;
             }
         }
         VkFence imgRelease = VK_NULL_HANDLE;
         if (idx < ps->appImgFence.size()) imgRelease = ps->appImgFence[idx];
         if (imgRelease && imgRelease != slotWait) {
-            vkCheck(dgpuVk.WaitForFences(dd->dgpu.device, 1, &imgRelease, VK_TRUE, UINT64_MAX),
-                    "wait app img");
+            VkResult wr =
+                waitFenceOrBail(dd->dgpu.device, dgpuVk.WaitForFences, imgRelease, "wait app img");
+            if (wr == VK_ERROR_OUT_OF_DATE_KHR) return wr;
         }
 
         uint32_t realIdx = 0;
-        // Finite timeout when the app owns WSI — UINT64_MAX hangs forever if images
-        // were leaked by previously swallowed OUT_OF_DATE presents.
-        const uint64_t acqTimeoutNs = appOwnsRealWsi(ps) ? 1000000000ull : UINT64_MAX;
+        // Finite timeout when the app owns WSI or one-way owns opaque iGPU WSI —
+        // UINT64_MAX hangs forever if images were leaked / FIFO starves.
+        const uint64_t acqTimeoutNs =
+            (oneWayPresent || appOwnsRealWsi(ps)) ? kPresentFenceTimeoutNs : UINT64_MAX;
         VkResult acq = wsi.AcquireNextImageKHR(presentCtx.device, ps->realSwapchain, acqTimeoutNs,
                                                acqSem, VK_NULL_HANDLE, &realIdx);
         if (acq == VK_TIMEOUT) {
@@ -4061,9 +4353,13 @@ VKAPI_ATTR VkResult VKAPI_CALL xfsr_QueuePresentKHR(VkQueue queue,
             if (!loggedTo) {
                 loggedTo = true;
                 std::fprintf(stderr,
-                             "[xfsr] proxy acquire timed out — returning OUT_OF_DATE "
-                             "(recreate WSI)\n");
+                             "[xfsr] proxy acquire timed out — returning OUT_OF_DATE%s\n",
+                             oneWayPresent ? " (one-way → round-trip)" : " (recreate WSI)");
             }
+            if (oneWayPresent && !dd->forceRoundTripOffload) {
+                dd->forceRoundTripOffload = true;
+            }
+            signalAppPresentFences(dd);
             return VK_ERROR_OUT_OF_DATE_KHR;
         }
         if (acq == VK_ERROR_OUT_OF_DATE_KHR) {
@@ -4087,6 +4383,7 @@ VKAPI_ATTR VkResult VKAPI_CALL xfsr_QueuePresentKHR(VkQueue queue,
                         }
                         ps->displayW = nowW;
                         ps->displayH = nowH;
+                        signalAppPresentFences(dd);
                         return VK_SUCCESS;
                     }
                     std::fprintf(stderr,
@@ -4101,6 +4398,7 @@ VKAPI_ATTR VkResult VKAPI_CALL xfsr_QueuePresentKHR(VkQueue queue,
                 loggedAcq = true;
                 std::fprintf(stderr, "[xfsr] ignoring VK_ERROR_OUT_OF_DATE_KHR on proxy acquire\n");
             }
+            signalAppPresentFences(dd);
             return VK_SUCCESS;
         }
         if (acq != VK_SUCCESS && acq != VK_SUBOPTIMAL_KHR) {
@@ -4494,6 +4792,7 @@ VKAPI_ATTR VkResult VKAPI_CALL xfsr_QueuePresentKHR(VkQueue queue,
                     }
                     ps->displayW = nowW;
                     ps->displayH = nowH;
+                    signalAppPresentFences(dd);
                     return VK_SUCCESS;
                 }
                 std::fprintf(stderr,
@@ -4556,6 +4855,8 @@ PFN_vkVoidFunction resolveInstance(const char* pName) {
         return reinterpret_cast<PFN_vkVoidFunction>(::xfsr_GetDeviceProcAddr);
     if (std::strcmp(pName, "vkCreateDevice") == 0)
         return reinterpret_cast<PFN_vkVoidFunction>(xfsr_CreateDevice);
+    if (std::strcmp(pName, "vkEnumerateDeviceExtensionProperties") == 0)
+        return reinterpret_cast<PFN_vkVoidFunction>(xfsr_EnumerateDeviceExtensionProperties);
     if (std::strcmp(pName, "vkEnumeratePhysicalDevices") == 0)
         return reinterpret_cast<PFN_vkVoidFunction>(xfsr_EnumeratePhysicalDevices);
     if (std::strcmp(pName, "vkEnumeratePhysicalDeviceGroups") == 0 ||
@@ -4565,11 +4866,18 @@ PFN_vkVoidFunction resolveInstance(const char* pName) {
         return reinterpret_cast<PFN_vkVoidFunction>(xfsr_GetPhysicalDeviceSurfaceCapabilitiesKHR);
     if (std::strcmp(pName, "vkGetPhysicalDeviceSurfaceCapabilities2KHR") == 0)
         return reinterpret_cast<PFN_vkVoidFunction>(xfsr_GetPhysicalDeviceSurfaceCapabilities2KHR);
-    if (std::strcmp(pName, "vkGetPhysicalDeviceMemoryProperties") == 0)
+    // Only intercept memory-property queries when VRAM spoof is active. Otherwise
+    // leave the loader/ICD proc in place — Hookshot (and FSR3's second instance)
+    // SIGSEGV'd in our trampoline during image-pool init when we always hooked.
+    if (std::strcmp(pName, "vkGetPhysicalDeviceMemoryProperties") == 0) {
+        if (getSpoofedVramBytes() == 0) return nullptr;
         return reinterpret_cast<PFN_vkVoidFunction>(xfsr_GetPhysicalDeviceMemoryProperties);
+    }
     if (std::strcmp(pName, "vkGetPhysicalDeviceMemoryProperties2") == 0 ||
-        std::strcmp(pName, "vkGetPhysicalDeviceMemoryProperties2KHR") == 0)
+        std::strcmp(pName, "vkGetPhysicalDeviceMemoryProperties2KHR") == 0) {
+        if (getSpoofedVramBytes() == 0) return nullptr;
         return reinterpret_cast<PFN_vkVoidFunction>(xfsr_GetPhysicalDeviceMemoryProperties2);
+    }
     return nullptr;
 }
 
@@ -4578,11 +4886,15 @@ PFN_vkVoidFunction resolveDevice(const char* pName) {
         return reinterpret_cast<PFN_vkVoidFunction>(::xfsr_GetDeviceProcAddr);
     if (std::strcmp(pName, "vkAllocateMemory") == 0)
         return reinterpret_cast<PFN_vkVoidFunction>(xfsr_AllocateMemory);
-    if (std::strcmp(pName, "vkGetPhysicalDeviceMemoryProperties") == 0)
+    if (std::strcmp(pName, "vkGetPhysicalDeviceMemoryProperties") == 0) {
+        if (getSpoofedVramBytes() == 0) return nullptr;
         return reinterpret_cast<PFN_vkVoidFunction>(xfsr_GetPhysicalDeviceMemoryProperties);
+    }
     if (std::strcmp(pName, "vkGetPhysicalDeviceMemoryProperties2") == 0 ||
-        std::strcmp(pName, "vkGetPhysicalDeviceMemoryProperties2KHR") == 0)
+        std::strcmp(pName, "vkGetPhysicalDeviceMemoryProperties2KHR") == 0) {
+        if (getSpoofedVramBytes() == 0) return nullptr;
         return reinterpret_cast<PFN_vkVoidFunction>(xfsr_GetPhysicalDeviceMemoryProperties2);
+    }
     if (std::strcmp(pName, "vkDestroyDevice") == 0)
         return reinterpret_cast<PFN_vkVoidFunction>(xfsr_DestroyDevice);
     if (std::strcmp(pName, "vkCreateSampler") == 0)
@@ -4687,7 +4999,8 @@ VKAPI_ATTR PFN_vkVoidFunction VKAPI_CALL xfsr_GetDeviceProcAddr(VkDevice device,
         if (it != g_devices.end()) dd = it->second;
         auto cit = g_companionGdpa.find(keyOf(device));
         if (cit != g_companionGdpa.end()) companionGdpa = cit->second;
-        if (!g_instances.empty()) id = g_instances.begin()->second;
+        if (dd && dd->inst) id = dd->inst;
+        else if (!g_instances.empty()) id = g_instances.begin()->second;
     }
     // Only intercept swapchain/present on the app's tracked dGPU device.
     // Companion iGPU must get real ICD entry points (otherwise Presenter recurses into us).

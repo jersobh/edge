@@ -3,12 +3,13 @@
 
 #include <cstdio>
 #include <cstring>
+#include <stdexcept>
 
 namespace {
 
 struct EdgeConsts {
     float sizes[4]; // renderW, renderH, displayW, displayH
-    float opts[4];  // sharpness, swizzleBgra, mode(0=quality 1=perf), scale
+    float opts[4];  // sharpness, swizzleBgra, mode, scale
     float extra[4]; // beautify (0 = color-neutral, matches FSR1/NIS/blit)
 };
 
@@ -43,6 +44,9 @@ float parseFloat01(const char* e) {
 
 int parseEdgeModeEnv(const char* e) {
     if (!e || !e[0]) return 0;
+    if (std::strcmp(e, "quality-hq") == 0 || std::strcmp(e, "quality_hq") == 0 ||
+        std::strcmp(e, "hq") == 0 || std::strcmp(e, "4") == 0)
+        return 4;
     if (std::strcmp(e, "competitive") == 0 || std::strcmp(e, "comp") == 0 ||
         std::strcmp(e, "esports") == 0 || std::strcmp(e, "lowlag") == 0 ||
         std::strcmp(e, "3") == 0)
@@ -53,9 +57,20 @@ int parseEdgeModeEnv(const char* e) {
     if (e[0] == '1' || std::strcmp(e, "perf") == 0 || std::strcmp(e, "lite") == 0 ||
         std::strcmp(e, "edge-lite") == 0 || std::strcmp(e, "edge_lite") == 0)
         return 1;
-    if (e[0] == '0' || std::strcmp(e, "quality") == 0 || std::strcmp(e, "hq") == 0)
+    if (e[0] == '0' || std::strcmp(e, "quality") == 0)
         return 0;
     return 0;
+}
+
+bool deviceSupportsFp16Edge(VkPhysicalDevice phys) {
+    VkPhysicalDevice16BitStorageFeatures storage16{
+        VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_16BIT_STORAGE_FEATURES};
+    VkPhysicalDeviceVulkan12Features f12{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_VULKAN_1_2_FEATURES};
+    f12.pNext = &storage16;
+    VkPhysicalDeviceFeatures2 f2{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_FEATURES_2};
+    f2.pNext = &f12;
+    vkGetPhysicalDeviceFeatures2(phys, &f2);
+    return f12.shaderFloat16 && storage16.storageBuffer16BitAccess;
 }
 
 void createMappedUbo(DeviceContext* ctx, VkBuffer* buf, VkDeviceMemory* mem, void** mapped) {
@@ -142,7 +157,44 @@ void fillUbo(EdgePass& pass, int slot, bool swizzle) {
     std::memcpy(pass.uboMapped[slot], &c, sizeof(c));
 }
 
+VkPipeline makeComputePipe(DeviceContext* ctx, VkPipelineLayout layout, const char* spv) {
+    auto& d = ctx->vk;
+    auto code = readSpirv(xfsrShaderPath(spv).c_str());
+    VkShaderModuleCreateInfo sci{VK_STRUCTURE_TYPE_SHADER_MODULE_CREATE_INFO};
+    sci.codeSize = code.size() * sizeof(uint32_t);
+    sci.pCode = code.data();
+    VkShaderModule mod = VK_NULL_HANDLE;
+    vkCheck(d.CreateShaderModule(ctx->device, &sci, nullptr, &mod), "vkCreateShaderModule(edge)");
+    VkPipelineShaderStageCreateInfo stage{VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO};
+    stage.stage = VK_SHADER_STAGE_COMPUTE_BIT;
+    stage.module = mod;
+    stage.pName = "main";
+    VkComputePipelineCreateInfo ci{VK_STRUCTURE_TYPE_COMPUTE_PIPELINE_CREATE_INFO};
+    ci.stage = stage;
+    ci.layout = layout;
+    VkPipeline pipe = VK_NULL_HANDLE;
+    vkCheck(d.CreateComputePipelines(ctx->device, VK_NULL_HANDLE, 1, &ci, nullptr, &pipe),
+            "vkCreateComputePipelines(edge)");
+    d.DestroyShaderModule(ctx->device, mod, nullptr);
+    return pipe;
+}
+
 } // namespace
+
+const char* EdgePass::modeName(int mode) {
+    switch (mode) {
+    case 1:
+        return "perf";
+    case 2:
+        return "nearest";
+    case 3:
+        return "competitive";
+    case 4:
+        return "quality-hq";
+    default:
+        return "quality";
+    }
+}
 
 void EdgePass::init(DeviceContext* deviceCtx) {
     ctx = deviceCtx;
@@ -156,8 +208,15 @@ void EdgePass::init(DeviceContext* deviceCtx) {
     if (const char* e = xfsrEnv("XFSR_EDGE_MODE", "CROSSVULKAN_EDGE_MODE")) {
         setMode(parseEdgeModeEnv(e));
     }
-    std::printf("EdgePass on %s: sharpness=%.2f mode=%s\n", ctx->props.deviceName, sharpness,
-                perfMode ? "perf" : (edgeMode == 2 ? "nearest" : "quality"));
+
+    useFp16 = deviceSupportsFp16Edge(ctx->physical) && (ctx->props.vendorID == 0x1002);
+    if (const char* e = xfsrEnv("XFSR_EDGE_FP16", "CROSSVULKAN_EDGE_FP16")) {
+        if (e[0] == '0') useFp16 = false;
+        if (e[0] == '1') useFp16 = deviceSupportsFp16Edge(ctx->physical);
+    }
+
+    std::printf("EdgePass on %s: sharpness=%.2f mode=%s fp16=%d\n", ctx->props.deviceName, sharpness,
+                modeName(edgeMode), useFp16 ? 1 : 0);
 
     VkDescriptorSetLayoutBinding binds[4]{};
     binds[0].binding = 0;
@@ -189,22 +248,20 @@ void EdgePass::init(DeviceContext* deviceCtx) {
     vkCheck(d.CreatePipelineLayout(ctx->device, &plci, nullptr, &pipelineLayout),
             "vkCreatePipelineLayout(edge)");
 
-    auto code = readSpirv(xfsrShaderPath("edge_pass.comp.spv").c_str());
-    VkShaderModuleCreateInfo sci{VK_STRUCTURE_TYPE_SHADER_MODULE_CREATE_INFO};
-    sci.codeSize = code.size() * sizeof(uint32_t);
-    sci.pCode = code.data();
-    VkShaderModule mod = VK_NULL_HANDLE;
-    vkCheck(d.CreateShaderModule(ctx->device, &sci, nullptr, &mod), "vkCreateShaderModule(edge)");
-    VkPipelineShaderStageCreateInfo stage{VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO};
-    stage.stage = VK_SHADER_STAGE_COMPUTE_BIT;
-    stage.module = mod;
-    stage.pName = "main";
-    VkComputePipelineCreateInfo ci{VK_STRUCTURE_TYPE_COMPUTE_PIPELINE_CREATE_INFO};
-    ci.stage = stage;
-    ci.layout = pipelineLayout;
-    vkCheck(d.CreateComputePipelines(ctx->device, VK_NULL_HANDLE, 1, &ci, nullptr, &pipeline),
-            "vkCreateComputePipelines(edge)");
-    d.DestroyShaderModule(ctx->device, mod, nullptr);
+    const char* liteSpv = useFp16 ? "edge_pass_fp16.comp.spv" : "edge_pass_fp32.comp.spv";
+    try {
+        pipeline = makeComputePipe(ctx, pipelineLayout, liteSpv);
+    } catch (...) {
+        // Fall back to legacy alias if split SPIR-V not installed yet.
+        pipeline = makeComputePipe(ctx, pipelineLayout, "edge_pass.comp.spv");
+        useFp16 = false;
+    }
+    try {
+        pipelineHq = makeComputePipe(ctx, pipelineLayout, "edge_pass_hq.comp.spv");
+    } catch (...) {
+        pipelineHq = VK_NULL_HANDLE;
+        std::fprintf(stderr, "EdgePass: quality-hq SPIR-V missing — HQ mode unavailable\n");
+    }
 
     VkDescriptorPoolSize sizes[] = {
         {VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER, kOutRing},
@@ -265,11 +322,13 @@ void EdgePass::destroy() {
     }
     if (pool && d.DestroyDescriptorPool) d.DestroyDescriptorPool(ctx->device, pool, nullptr);
     if (pipeline && d.DestroyPipeline) d.DestroyPipeline(ctx->device, pipeline, nullptr);
+    if (pipelineHq && d.DestroyPipeline) d.DestroyPipeline(ctx->device, pipelineHq, nullptr);
     if (pipelineLayout && d.DestroyPipelineLayout)
         d.DestroyPipelineLayout(ctx->device, pipelineLayout, nullptr);
     if (dsl && d.DestroyDescriptorSetLayout) d.DestroyDescriptorSetLayout(ctx->device, dsl, nullptr);
     pool = VK_NULL_HANDLE;
     pipeline = VK_NULL_HANDLE;
+    pipelineHq = VK_NULL_HANDLE;
     pipelineLayout = VK_NULL_HANDLE;
     dsl = VK_NULL_HANDLE;
     ctx = nullptr;
@@ -288,6 +347,8 @@ void EdgePass::setPerfMode(bool perf) {
 }
 
 void EdgePass::setMode(int mode) {
+    if (mode < 0) mode = 0;
+    if (mode > 4) mode = 0;
     edgeMode = mode;
     perfMode = (mode == 1);
 }
@@ -330,7 +391,9 @@ void EdgePass::record(VkCommandBuffer cmd, const GpuImage& src, VkImageView dire
                     VK_PIPELINE_STAGE_TOP_OF_PIPE_BIT, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, 0,
                     VK_ACCESS_SHADER_WRITE_BIT);
 
-    d.CmdBindPipeline(cmd, VK_PIPELINE_BIND_POINT_COMPUTE, pipeline);
+    const bool wantHq = (edgeMode == 4) && pipelineHq != VK_NULL_HANDLE;
+    VkPipeline bindPipe = wantHq ? pipelineHq : pipeline;
+    d.CmdBindPipeline(cmd, VK_PIPELINE_BIND_POINT_COMPUTE, bindPipe);
     d.CmdBindDescriptorSets(cmd, VK_PIPELINE_BIND_POINT_COMPUTE, pipelineLayout, 0, 1, &sets[slot],
                             0, nullptr);
     const uint32_t gx = (displayW + 15) / 16;

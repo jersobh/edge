@@ -43,6 +43,13 @@ OUT_CLI=0
 RENDER_W=0
 RENDER_H=0
 RENDER_CLI=0
+# primary | largest | 0-based index | connector substring (eDP, HDMI-A-1, …)
+# Default "active" = monitor with focus (KWin activeOutputName), not DE "primary"
+# (laptop eDP is often primary while the desk HDMI is where games should open).
+MONITOR="${EDGESCALE_MONITOR:-${XFSR_MONITOR:-active}}"
+MONITOR_CLI=0
+MONITOR_INDEX=""
+MONITOR_NAME=""
 PRESET="${EDGESCALE_PRESET:-${EDGE_PRESET:-${XFSR_PRESET:-${CROSSVULKAN_PRESET_MODE:-quality}}}}"
 PRESET_CLI=0
 # Upscale mode: 1=upscaler, 0=blit (same scale, no shader), native=passthrough (no scale).
@@ -62,7 +69,7 @@ ONE_WAY="${EDGESCALE_IGPU_PRESENT:-${XFSR_IGPU_PRESENT:-}}"
 ONE_WAY_CLI=0
 RCAS="${EDGESCALE_RCAS:-${EDGE_RCAS:-${XFSR_RCAS:-${CROSSVULKAN_RCAS:-1}}}}"
 RCAS_CLI=0
-EDGE_MODE="${EDGESCALE_EDGE_MODE:-${EDGE_MODE:-${XFSR_EDGE_MODE:-perf}}}"
+EDGE_MODE="${EDGESCALE_EDGE_MODE:-${EDGE_MODE:-${XFSR_EDGE_MODE:-quality}}}"
 EDGE_MODE_CLI=0
 COMPETITIVE="${EDGESCALE_COMPETITIVE:-0}"
 COMPETITIVE_CLI=0
@@ -117,6 +124,12 @@ Options:
                                           quality = 1.5×, balanced = 1.7×
                                           performance = 2.0×, ultra = 2.5×
   --output WxH                            Output / display resolution (default: auto-detect, else 1920x1080)
+  --monitor active|primary|largest|<N>|<name>|WxH
+                                          Which display to target (size + SDL fullscreen index).
+                                          active=focused output (default; KWin), primary=DE primary,
+                                          largest=most pixels, N=0-based index, name=connector (eDP,
+                                          HDMI), or mode WxH. --output WxH matches that panel.
+                                          Env: EDGESCALE_MONITOR
   --render WxH                            Internal render resolution (overrides preset scale)
   --upscaler edge|fsr1|nis|blit|nearest   Spatial upscaler (default: edge for hybrid/offload, fsr1 for legacy).
                                           edge = high-performance sub-pixel reconstruction (recommended)
@@ -124,7 +137,9 @@ Options:
                                           fsr1 = AMD FidelityFX Super Resolution 1.0
                                           blit = linear blit at preset scale
                                           nearest = nearest-neighbor blit (2D pixel art)
-  --edge-mode quality|perf|nearest|comp   EdgePass mode (default: quality; perf = edge-lite; nearest = 2D; comp = ultra-low-latency)
+  --edge-mode quality|perf|nearest|comp|quality-hq
+                                          EdgePass mode (default: quality; perf = lite; nearest = 2D;
+                                          comp = ultra-low-latency; quality-hq = Di Zenzo LDS)
   --edge-sharpness 0..1                   EdgePass post-scale sharpen (default: 0.60)
   --competitive / --esports               Competitive mode: lowest latency EdgePass, immediate present, DXVK low-latency
   --hybrid                                Full iGPU-native offload: dGPU renders low-res; iGPU reconstructs & presents.
@@ -346,9 +361,11 @@ apply_profile_for_command() {
       edge_mode|edge-mode)
         if [[ $EDGE_MODE_CLI -eq 0 ]]; then
           case "$val" in
-            quality|hq|0) EDGE_MODE=quality ;;
+            quality|0) EDGE_MODE=quality ;;
+            quality-hq|quality_hq|hq|4) EDGE_MODE=quality-hq ;;
             perf|lite|edge-lite|1) EDGE_MODE=perf ;;
             nearest|nn|pixel|2) EDGE_MODE=nearest ;;
+            competitive|comp|esports|3) EDGE_MODE=competitive ;;
             *) EDGE_MODE="$val" ;;
           esac
         fi
@@ -483,6 +500,10 @@ while [[ $# -gt 0 ]]; do
       OUT_W="${2%%x*}"; OUT_H="${2##*x}"; OUT_CLI=1; shift 2 ;;
     --output=*)
       o="${1#*=}"; OUT_W="${o%%x*}"; OUT_H="${o##*x}"; OUT_CLI=1; shift ;;
+    --monitor)
+      MONITOR="${2:?}"; MONITOR_CLI=1; shift 2 ;;
+    --monitor=*)
+      MONITOR="${1#*=}"; MONITOR_CLI=1; shift ;;
     --render)
       RENDER_W="${2%%x*}"; RENDER_H="${2##*x}"; RENDER_CLI=1; shift 2 ;;
     --render=*)
@@ -536,12 +557,13 @@ while [[ $# -gt 0 ]]; do
       EDGE_MODE="${2:?}"; EDGE_MODE_CLI=1; shift 2
       if [[ $UPSCALER_CLI -eq 0 ]]; then UPSCALER=edge; UPSCALER_CLI=1; FSR=1; FSR_CLI=1; NATIVE=0; fi
       case "$EDGE_MODE" in
-        quality|hq|0) EDGE_MODE=quality ;;
+        quality|0) EDGE_MODE=quality ;;
+        quality-hq|quality_hq|hq|4) EDGE_MODE=quality-hq ;;
         perf|lite|edge-lite|1) EDGE_MODE=perf ;;
         nearest|nn|pixel|2) EDGE_MODE=nearest ;;
         competitive|comp|esports|lowlag|3) EDGE_MODE=competitive ;;
         *)
-          echo "edgerun: invalid --edge-mode '$EDGE_MODE' (quality|perf|nearest|competitive)" >&2
+          echo "edgerun: invalid --edge-mode '$EDGE_MODE' (quality|perf|nearest|competitive|quality-hq)" >&2
           exit 2
           ;;
       esac
@@ -550,12 +572,13 @@ while [[ $# -gt 0 ]]; do
       EDGE_MODE="${1#*=}"; EDGE_MODE_CLI=1; shift
       if [[ $UPSCALER_CLI -eq 0 ]]; then UPSCALER=edge; UPSCALER_CLI=1; FSR=1; FSR_CLI=1; NATIVE=0; fi
       case "$EDGE_MODE" in
-        quality|hq|0) EDGE_MODE=quality ;;
+        quality|0) EDGE_MODE=quality ;;
+        quality-hq|quality_hq|hq|4) EDGE_MODE=quality-hq ;;
         perf|lite|edge-lite|1) EDGE_MODE=perf ;;
         nearest|nn|pixel|2) EDGE_MODE=nearest ;;
         competitive|comp|esports|lowlag|3) EDGE_MODE=competitive ;;
         *)
-          echo "edgerun: invalid --edge-mode '$EDGE_MODE' (quality|perf|nearest|competitive)" >&2
+          echo "edgerun: invalid --edge-mode '$EDGE_MODE' (quality|perf|nearest|competitive|quality-hq)" >&2
           exit 2
           ;;
       esac
@@ -767,11 +790,11 @@ command_looks_opengl() {
     [[ "$a" == "--" || "$a" == -* ]] && continue
     base="$(basename "$a" 2>/dev/null || echo "$a")"
     case "${base,,}" in
-      glmark2|glmark2-es2|glmark2-wayland|glxgears|glxinfo|xfsr_load_gl|*sf30th*)
+      glmark2|glmark2-es2|glmark2-wayland|glxgears|glxinfo|xfsr_load_gl|*sf30th*|*tomb123*|*tombraider*)
         return 0 ;;
     esac
     case "${a,,}" in
-      *glmark2*|*glxgears*|*xfsr_load_gl*|*sf30thanniversary*) return 0 ;;
+      *glmark2*|*glxgears*|*xfsr_load_gl*|*sf30thanniversary*|*2478970*|*tomb123*|*tombraider*) return 0 ;;
     esac
     cand="$a"
     if [[ ! -f "$cand" ]] && command -v "$cand" >/dev/null 2>&1; then
@@ -842,6 +865,13 @@ resolve_zink_mode() {
     return 0
   fi
   if [[ $USE_ZINK -ne 2 ]]; then
+    return 0
+  fi
+  # Known OpenGL games (native or under Proton like Tomb Raider I-III Remastered)
+  local _app="${SteamAppId:-${SteamAppID:-${SteamGameId:-}}}"
+  if [[ "$_app" == "2478970" ]] || command_looks_opengl "$@"; then
+    USE_ZINK=1
+    echo "edgerun: auto: OpenGL title detected ($([ "$_app" == "2478970" ] && echo "Tomb Raider I-III Remastered" || echo "OpenGL")) — enabling Zink for EdgeScale." >&2
     return 0
   fi
   if command_looks_proton "$@"; then
@@ -953,56 +983,344 @@ case "$FSR" in
     ;;
 esac
 
-# Auto-detect primary display when --output was not given.
+# Title-specific defaults before scale/monitor math (so PRESET changes take effect).
+# Hookshot: CPU+VRAM bound on 4 GB cards; Edge present is cheap (~1–10 ms).
+# Proton/Wine (CoD4, etc.): same monitor/DSR targeting via XFSR_DISPLAY_EXTENT —
+# never SDL_VIDEODRIVER=x11 / SDL_VIDEO_FULLSCREEN_DISPLAY (breaks DXVK windowing).
+HOOKSHOT_TITLE=0
+LONGSHOT_TITLE=0
+PROTON_TITLE=0
+COD4_TITLE=0
+if command_looks_proton "$@"; then
+  PROTON_TITLE=1
+fi
+_steam_app_early="${SteamAppId:-${SteamAppID:-${SteamGameId:-}}}"
+case "$_steam_app_early" in
+  7940) COD4_TITLE=1 ;;
+esac
+for _arg in "$@"; do
+  case "$_arg" in
+    *.AppImage)
+      if [[ ! -e /dev/fuse ]]; then
+        export APPIMAGE_EXTRACT_AND_RUN=1
+      fi
+      ;;
+  esac
+  case "$_arg" in
+    *iw3mp*|*iw3sp*|*Call\ of\ Duty\ 4*|*CallofDuty4*) COD4_TITLE=1 ;;
+  esac
+  case "$(basename -- "$_arg" 2>/dev/null)" in
+    Hookshot*|hookshot|Hookshot-*-x86_64.AppImage)
+      HOOKSHOT_TITLE=1
+      # Default: stay on dGPU. User --offload/--one-way still wins (OFFLOAD_CLI).
+      if [[ $OFFLOAD_CLI -eq 0 && $HYBRID_CLI -eq 0 ]]; then
+        OFFLOAD=0
+      fi
+      if [[ $PRESET_CLI -eq 0 ]]; then
+        PRESET=performance
+      fi
+      # edge-mode=perf (not competitive): competitive can hide the identity HUD.
+      if [[ $EDGE_MODE_CLI -eq 0 ]]; then
+        EDGE_MODE=perf
+      fi
+      ;;
+    longshot*|Longshot*|longshot-builder*|Longshot-*-x86_64.AppImage)
+      # Longshot: keep dual-GPU offload, but default to round-trip (dGPU WSI).
+      # Opaque one-way iGPU present breaks Longshot's NVIDIA present-gate / presenter.
+      LONGSHOT_TITLE=1
+      if [[ $ONE_WAY_CLI -eq 0 && $HYBRID_CLI -eq 0 ]]; then
+        ONE_WAY=0
+        ONE_WAY_CLI=1
+      fi
+      if [[ $PRESET_CLI -eq 0 ]]; then
+        PRESET=performance
+      fi
+      if [[ $EDGE_MODE_CLI -eq 0 ]]; then
+        EDGE_MODE=perf
+      fi
+      ;;
+    iw3mp.exe|iw3sp.exe|iw3mp|iw3sp) COD4_TITLE=1 ;;
+  esac
+done
+unset _arg _steam_app_early
+
+# Hookshot process-env knobs (override a missing hookshot_env.txt line).
+# Do NOT default TEX_MAX_DIM / VRAM_MB / COMPACT — those caused black 3D and
+# stuck map loads on GTX 1650. RX_VK_LOW_SPEC only seeds a missing options.ini.
+if [[ $HOOKSHOT_TITLE -eq 1 ]]; then
+  # Drop prior aggressive caps from an older edgerun / shell export.
+  unset RX_VK_TEX_MAX_DIM RX_VK_TEX_SKIP_MB RX_VK_TEX_MAX_MB RX_VK_VRAM_MB \
+        RX_VK_COMPACT HOS_DYNRES 2>/dev/null || true
+  export RX_VK_WB_MAX_KB="${RX_VK_WB_MAX_KB:-1024}"
+  export RX_VK_ANISO="${RX_VK_ANISO:-1}"
+  export RX_VK_MOVIE_UPSCALE="${RX_VK_MOVIE_UPSCALE:-linear}"
+  export RX_VK_FSR="${RX_VK_FSR:-0}"
+  export RX_VK_PACE="${RX_VK_PACE:-0}"
+  export RX_VK_WAIT_GPU="${RX_VK_WAIT_GPU:-0}"
+  # 1280x720 is rejected ("not a size") → silent 2048x1152; use a menu size.
+  export HOS_OUTPUT_RES="${HOS_OUTPUT_RES:-1920x1080}"
+  echo "edgerun: Hookshot perf env (WB_MAX=${RX_VK_WB_MAX_KB}KB HOS_OUTPUT_RES=${HOS_OUTPUT_RES})" >&2
+fi
+
+# Enumerate connected outputs as lines: name|WxH|primary(0|1)|index
+# Prefers kscreen-doctor JSON (Wayland/KDE), then xrandr. Avoids picking the
+# wrong panel when laptop 16:9 + external 16:10 are both connected.
+list_displays() {
+  local out=""
+  if command -v kscreen-doctor >/dev/null 2>&1 && command -v python3 >/dev/null 2>&1; then
+    out="$(kscreen-doctor -j 2>/dev/null | python3 -c '
+import json,sys
+try:
+    d=json.load(sys.stdin)
+except Exception:
+    sys.exit(0)
+rows=[]
+for o in (d.get("outputs") or []):
+    if not o.get("enabled") or not o.get("connected"):
+        continue
+    name=o.get("name") or "out"
+    w=h=0
+    modes=o.get("modes") or []
+    mid=o.get("currentModeId") or o.get("preferredModeId")
+    for m in modes:
+        if str(m.get("id"))==str(mid) or m.get("preferred"):
+            s=m.get("size") or {}
+            w=int(s.get("width") or 0); h=int(s.get("height") or 0)
+            if w and h: break
+    if not w:
+        for m in modes:
+            if m.get("preferred") or "*" in str(m.get("name","")):
+                s=m.get("size") or {}
+                w=int(s.get("width") or 0); h=int(s.get("height") or 0)
+                if w and h: break
+    if not w:
+        s=o.get("size") or {}
+        w=int(s.get("width") or 0); h=int(s.get("height") or 0)
+    if not w:
+        continue
+    pos=o.get("pos") or {}
+    px=int(pos.get("x") or 0); py=int(pos.get("y") or 0)
+    prio=int(o.get("priority") or 99)
+    rows.append((px, py, name, w, h, 1 if prio==1 else 0))
+# SDL/X11 fullscreen index follows left-to-right layout, not kscreen JSON order.
+rows.sort(key=lambda r: (r[0], r[1], r[2]))
+for i,(_x,_y,name,w,h,prim) in enumerate(rows):
+    print("%s|%dx%d|%d|%d"%(name,w,h,prim,i))
+' 2>/dev/null || true)"
+  fi
+  if [[ -z "$out" ]] && command -v xrandr >/dev/null 2>&1; then
+    out="$(xrandr --current 2>/dev/null | awk '
+      / connected/ {
+        name=$1
+        prim = ($0 ~ / primary/) ? 1 : 0
+        # "1920x1080+0+0" after connected
+        for (i=1;i<=NF;i++) {
+          if ($i ~ /^[0-9]+x[0-9]+\+[0-9]+\+[0-9]+/) {
+            split($i, a, /[x+]/)
+            printf "%s|%dx%d|%d|%d\n", name, a[1], a[2], prim, idx
+            idx++
+            break
+          }
+        }
+      }
+    ' || true)"
+  fi
+  printf '%s' "$out"
+}
+
+# Focused output name (KWin), if available.
+active_output_name() {
+  local n=""
+  if command -v qdbus6 >/dev/null 2>&1; then
+    n="$(qdbus6 org.kde.KWin /KWin org.kde.KWin.activeOutputName 2>/dev/null || true)"
+  elif command -v qdbus >/dev/null 2>&1; then
+    n="$(qdbus org.kde.KWin /KWin org.kde.KWin.activeOutputName 2>/dev/null || true)"
+  fi
+  [[ -n "$n" && "$n" != *"Error"* && "$n" != *"does not exist"* ]] && printf '%s' "$n"
+}
+
+# Auto-detect display size from --monitor / EDGESCALE_MONITOR.
+# MONITOR_INDEX from kscreen/xrandr is only a layout hint — SDL X11 vs Wayland
+# reorder displays, so pin_sdl_fullscreen_display() re-resolves after WSI choice.
 detect_display_size() {
-  local w="" h=""
-  if command -v xrandr >/dev/null 2>&1; then
-    # Prefer the primary connected mode; fall back to first connected.
-    # `|| true` — xrandr fails under pure Wayland / no DISPLAY with pipefail.
-    local line
-    line="$(xrandr --current 2>/dev/null | awk '/ connected primary/{print; exit} / connected/{print; exit}' || true)"
-    if [[ -n "$line" ]]; then
-      if [[ "$line" =~ ([0-9]+)x([0-9]+)\+ ]]; then
+  local w="" h="" pick="" name="" size="" prim="" idx="" best_px=0
+  local want="${MONITOR:-active}"
+  local lines active=""
+  lines="$(list_displays)"
+  if [[ -z "$lines" ]]; then
+    if command -v xdpyinfo >/dev/null 2>&1; then
+      local dim
+      dim="$(xdpyinfo 2>/dev/null | awk '/dimensions:/{print $2; exit}' || true)"
+      if [[ "$dim" =~ ^([0-9]+)x([0-9]+)$ ]]; then
         w="${BASH_REMATCH[1]}"; h="${BASH_REMATCH[2]}"
       fi
     fi
-  fi
-  if [[ -z "$w" ]] && command -v xdpyinfo >/dev/null 2>&1; then
-    local dim
-    dim="$(xdpyinfo 2>/dev/null | awk '/dimensions:/{print $2; exit}' || true)"
-    if [[ "$dim" =~ ^([0-9]+)x([0-9]+)$ ]]; then
+  else
+    case "$want" in
+      active|focus|focused|current)
+        active="$(active_output_name)"
+        if [[ -n "$active" ]]; then
+          pick="$(printf '%s\n' "$lines" | awk -F'|' -v w="$active" '
+            BEGIN{IGNORECASE=1}
+            tolower($1)==tolower(w) {print; exit}
+            index(tolower($1), tolower(w))>0 {print; exit}
+          ')"
+        fi
+        if [[ -z "$pick" ]]; then
+          pick="$(printf '%s\n' "$lines" | awk -F'|' '$3==1{print; exit}')"
+          [[ -z "$pick" ]] && pick="$(printf '%s\n' "$lines" | head -n1)"
+        fi
+        ;;
+      primary|auto|"")
+        pick="$(printf '%s\n' "$lines" | awk -F'|' '$3==1{print; exit}')"
+        [[ -z "$pick" ]] && pick="$(printf '%s\n' "$lines" | head -n1)"
+        ;;
+      largest|max)
+        while IFS='|' read -r name size prim idx; do
+          [[ -z "$size" ]] && continue
+          local pw="${size%%x*}" ph="${size##*x}"
+          local px=$((pw * ph))
+          if (( px > best_px )); then
+            best_px=$px
+            pick="$name|$size|$prim|$idx"
+          fi
+        done <<< "$lines"
+        ;;
+      [0-9]*x[0-9]*)
+        # Exact mode match (e.g. --output 1920x1080 → laptop 16:9, not 1920x1200)
+        pick="$(printf '%s\n' "$lines" | awk -F'|' -v s="$want" '$2==s{print; exit}')"
+        ;;
+      ''|*[!0-9]*)
+        # Connector name / substring (eDP, HDMI-A-1, HDMI, …)
+        pick="$(printf '%s\n' "$lines" | awk -F'|' -v w="$want" '
+          BEGIN{IGNORECASE=1}
+          index(tolower($1), tolower(w))>0 {print; exit}
+        ')"
+        ;;
+      *)
+        # Numeric index (layout order — may not match SDL; prefer name/WxH)
+        pick="$(printf '%s\n' "$lines" | awk -F'|' -v i="$want" '$4==i{print; exit}')"
+        ;;
+    esac
+    [[ -z "$pick" ]] && pick="$(printf '%s\n' "$lines" | head -n1)"
+    IFS='|' read -r name size prim idx <<< "$pick"
+    if [[ "$size" =~ ^([0-9]+)x([0-9]+)$ ]]; then
       w="${BASH_REMATCH[1]}"; h="${BASH_REMATCH[2]}"
-    fi
-  fi
-  # Wayland: wlr-randr when available
-  if [[ -z "$w" ]] && command -v wlr-randr >/dev/null 2>&1; then
-    local mode
-    mode="$(wlr-randr 2>/dev/null | awk '/current/{print $1; exit}' || true)"
-    if [[ "$mode" =~ ^([0-9]+)x([0-9]+)$ ]]; then
-      w="${BASH_REMATCH[1]}"; h="${BASH_REMATCH[2]}"
+      MONITOR_INDEX="$idx"
+      MONITOR_NAME="$name"
     fi
   fi
   if [[ -n "$w" && -n "$h" && "$w" -ge 640 && "$h" -ge 480 ]]; then
     OUT_W="$w"
     OUT_H="$h"
-    echo "edgerun: detected display ${OUT_W}x${OUT_H}" >&2
+    if [[ -n "$name" ]]; then
+      echo "edgerun: monitor ${name} ${OUT_W}x${OUT_H} (select=${want})" >&2
+    else
+      echo "edgerun: detected display ${OUT_W}x${OUT_H}" >&2
+    fi
+  fi
+}
+
+# SDL X11 vs Wayland reorder display indices on multi-monitor (verified: X11 eDP=0
+# HDMI=1, Wayland HDMI=0 eDP=1). Resolve SDL_VIDEO_FULLSCREEN_DISPLAY after the
+# session WSI is finalized by matching the target mode (and connector hint).
+pin_sdl_fullscreen_display() {
+  local want_w="${1:-$OUT_W}" want_h="${2:-$OUT_H}" want_name="${3:-$MONITOR_NAME}"
+  local idx=""
+  if ! command -v python3 >/dev/null 2>&1; then
+    [[ -n "${MONITOR_INDEX}" ]] && idx="$MONITOR_INDEX"
+  else
+    idx="$(
+      WANT_W="$want_w" WANT_H="$want_h" WANT_NAME="$want_name" python3 - <<'PY' 2>/dev/null || true
+import ctypes, ctypes.util, os, sys
+w = int(os.environ.get("WANT_W") or 0)
+h = int(os.environ.get("WANT_H") or 0)
+name = (os.environ.get("WANT_NAME") or "").lower()
+libname = ctypes.util.find_library("SDL2") or ctypes.util.find_library("SDL-2.0")
+if not libname:
+    sys.exit(0)
+sdl = ctypes.CDLL(libname)
+sdl.SDL_Init.argtypes = [ctypes.c_uint32]
+sdl.SDL_Init.restype = ctypes.c_int
+sdl.SDL_Quit.argtypes = []
+sdl.SDL_GetNumVideoDisplays.restype = ctypes.c_int
+sdl.SDL_GetDisplayName.argtypes = [ctypes.c_int]
+sdl.SDL_GetDisplayName.restype = ctypes.c_char_p
+class Mode(ctypes.Structure):
+    _fields_ = [("format", ctypes.c_uint32), ("w", ctypes.c_int), ("h", ctypes.c_int),
+                ("refresh_rate", ctypes.c_int), ("driverdata", ctypes.c_void_p)]
+sdl.SDL_GetCurrentDisplayMode.argtypes = [ctypes.c_int, ctypes.POINTER(Mode)]
+sdl.SDL_GetCurrentDisplayMode.restype = ctypes.c_int
+if sdl.SDL_Init(0x00000020) != 0:  # SDL_INIT_VIDEO
+    sys.exit(0)
+try:
+    n = sdl.SDL_GetNumVideoDisplays()
+    # Prefer exact WxH match; among ties prefer name substring (eDP / HDMI).
+    exact = []
+    for i in range(n):
+        m = Mode()
+        if sdl.SDL_GetCurrentDisplayMode(i, ctypes.byref(m)) != 0:
+            continue
+        dn = sdl.SDL_GetDisplayName(i) or b""
+        dn = dn.decode("utf-8", "replace")
+        if w and h and m.w == w and m.h == h:
+            exact.append((i, dn))
+    if exact:
+        if name:
+            for i, dn in exact:
+                if name in dn.lower() or any(p and p in dn.lower() for p in name.replace("-", " ").split()):
+                    print(i); sys.exit(0)
+            # Connector "HDMI-A-1" vs SDL "Lenovo …" — still use sole WxH match.
+        print(exact[0][0]); sys.exit(0)
+    # Fallback: name-only
+    if name:
+        for i in range(n):
+            dn = (sdl.SDL_GetDisplayName(i) or b"").decode("utf-8", "replace").lower()
+            if name in dn or "hdmi" in name and "hdmi" in dn or "edp" in name and ("edp" in dn or "built-in" in dn or "built in" in dn):
+                print(i); sys.exit(0)
+finally:
+    sdl.SDL_Quit()
+PY
+    )"
+  fi
+  if [[ -z "$idx" && -n "${MONITOR_INDEX}" ]]; then
+    idx="$MONITOR_INDEX"
+  fi
+  if [[ -n "$idx" ]]; then
+    MONITOR_INDEX="$idx"
+    export SDL_VIDEO_FULLSCREEN_DISPLAY="$idx"
+    export SDL_VIDEO_DISPLAY="$idx"
+    # SDL3 / newer titles
+    export SDL_HINT_VIDEO_DISPLAY_PRIORITY="$idx"
+    echo "edgerun: SDL fullscreen display index ${idx} (${want_w}x${want_h}${want_name:+ $want_name}; driver=${SDL_VIDEODRIVER:-auto})" >&2
   fi
 }
 
 # Env overrides for absolute sizes (EDGESCALE_* preferred, XFSR_* legacy).
-if [[ $OUT_CLI -eq 0 ]]; then
-  _ow="${EDGESCALE_OUTPUT_W:-${XFSR_OUTPUT_W:-}}"
-  _oh="${EDGESCALE_OUTPUT_H:-${XFSR_OUTPUT_H:-}}"
-  if [[ -n "$_ow" && -n "$_oh" ]]; then
-    OUT_W="$_ow"; OUT_H="$_oh"; OUT_CLI=1
-  elif [[ -n "${EDGESCALE_DISPLAY_EXTENT:-${XFSR_DISPLAY_EXTENT:-}}" ]]; then
-    _ext="${EDGESCALE_DISPLAY_EXTENT:-$XFSR_DISPLAY_EXTENT}"
-    OUT_W="${_ext%%x*}"; OUT_H="${_ext##*x}"; OUT_CLI=1
-  else
-    detect_display_size
-  fi
-  unset _ow _oh _ext
+# Always resolve --monitor so SDL fullscreen lands on the right panel even when
+# the user pinned --output WxH (laptop 16:9 vs external 16:10).
+_pin_out_w=""; _pin_out_h=""
+if [[ $OUT_CLI -eq 1 ]]; then
+  _pin_out_w="$OUT_W"; _pin_out_h="$OUT_H"
+elif [[ -n "${EDGESCALE_OUTPUT_W:-${XFSR_OUTPUT_W:-}}" && -n "${EDGESCALE_OUTPUT_H:-${XFSR_OUTPUT_H:-}}" ]]; then
+  _pin_out_w="${EDGESCALE_OUTPUT_W:-$XFSR_OUTPUT_W}"
+  _pin_out_h="${EDGESCALE_OUTPUT_H:-$XFSR_OUTPUT_H}"
+  OUT_W="$_pin_out_w"; OUT_H="$_pin_out_h"; OUT_CLI=1
+elif [[ -n "${EDGESCALE_DISPLAY_EXTENT:-${XFSR_DISPLAY_EXTENT:-}}" ]]; then
+  _ext="${EDGESCALE_DISPLAY_EXTENT:-$XFSR_DISPLAY_EXTENT}"
+  _pin_out_w="${_ext%%x*}"; _pin_out_h="${_ext##*x}"
+  OUT_W="$_pin_out_w"; OUT_H="$_pin_out_h"; OUT_CLI=1
+  unset _ext
 fi
+if [[ $OUT_CLI -eq 1 && $MONITOR_CLI -eq 0 ]]; then
+  # Match connector by mode (1920x1080 → eDP, 1920x1200 → HDMI).
+  MONITOR="${_pin_out_w}x${_pin_out_h}"
+fi
+detect_display_size
+if [[ -n "$_pin_out_w" && -n "$_pin_out_h" ]]; then
+  OUT_W="$_pin_out_w"; OUT_H="$_pin_out_h"
+fi
+unset _pin_out_w _pin_out_h
 if [[ $RENDER_CLI -eq 0 ]]; then
   _rw="${EDGESCALE_RENDER_W:-${XFSR_RENDER_W:-}}"
   _rh="${EDGESCALE_RENDER_H:-${XFSR_RENDER_H:-}}"
@@ -1012,7 +1330,34 @@ if [[ $RENDER_CLI -eq 0 ]]; then
   unset _rw _rh
 fi
 
+# Named --dsr presets (4k/1440p) are 16:9. Rebase to N× the real panel so a 16:10
+# desk (1920x1200) is not smashed to 1920x1080 (wrong ratio / CoD4 1440x1080 boot).
+# Explicit --dsr WxH / --render keeps the user's absolute size.
+if [[ ${DSR_CLI:-0} -eq 1 && $RENDER_CLI -eq 1 && "$OUT_W" -ge 64 && "$OUT_H" -ge 64 ]]; then
+  case "${DSR_VAL:-}" in
+    4k|4K|2160p)
+      RENDER_W=$(( OUT_W * 2 ))
+      RENDER_H=$(( OUT_H * 2 ))
+      echo "edgerun: --dsr 4k → ${RENDER_W}x${RENDER_H} (2× panel ${OUT_W}x${OUT_H})" >&2
+      ;;
+    1440p|2k|2K)
+      RENDER_W="$(awk -v w="$OUT_W" 'BEGIN{printf "%d", w*4/3+0.5}')"
+      RENDER_H="$(awk -v h="$OUT_H" 'BEGIN{printf "%d", h*4/3+0.5}')"
+      echo "edgerun: --dsr 1440p → ${RENDER_W}x${RENDER_H} (≈1.33× panel ${OUT_W}x${OUT_H})" >&2
+      ;;
+    1080p)
+      # Only meaningful when the panel is smaller; otherwise keep panel size.
+      if (( OUT_W * OUT_H < 1920 * 1080 )); then
+        RENDER_W=1920; RENDER_H=1080
+      else
+        RENDER_W="$OUT_W"; RENDER_H="$OUT_H"
+      fi
+      ;;
+  esac
+fi
+
 SCALE="$(scale_for_preset "$PRESET")"
+DSR_WINE_MODE=""
 if [[ $RENDER_CLI -eq 1 && "$RENDER_W" -ge 64 && "$RENDER_H" -ge 64 ]]; then
   # Absolute internal resolution — derive scale from output÷render (cap 0.125..8).
   SCALE="$(awk -v ow="$OUT_W" -v rw="$RENDER_W" 'BEGIN{
@@ -1022,7 +1367,24 @@ if [[ $RENDER_CLI -eq 1 && "$RENDER_W" -ge 64 && "$RENDER_H" -ge 64 ]]; then
     printf "%.4f", s
   }')"
   if awk -v s="$SCALE" 'BEGIN{exit !(s < 0.99)}'; then
-    echo "edgerun: DSR / supersampling active: render ${RENDER_W}x${RENDER_H} → display ${OUT_W}x${OUT_H} (SSAA, scale=$SCALE)" >&2
+    # Proton: expose the DSR mode via Wine. CoD4 is forced to that r_mode below so
+    # the layer sees a real 4K swapchain (SSAA). Other Proton titles soft-boot at the
+    # preset until the user picks the custom mode in-game.
+    if [[ ${PROTON_TITLE:-0} -eq 1 && ${COD4_TITLE:-0} -eq 1 ]]; then
+      # List the DSR mode for Options; CoD4 boots at panel size below (forcing a
+      # missing custom mode → 640x480/1440x1080). Keep the DSR scale (e.g. 0.5) —
+      # switching to preset upscale (1.5) + offload crashes IW3/COD4X at native res.
+      # Identity 1:1 present stays PASSTHROUGH until the user picks the custom mode.
+      DSR_WINE_MODE="${RENDER_W}x${RENDER_H}"
+      echo "edgerun: DSR ${DSR_WINE_MODE} listed for CoD4; boot ${OUT_W}x${OUT_H} (scale=$SCALE); pick ${DSR_WINE_MODE} in video options for SSAA" >&2
+    elif [[ ${PROTON_TITLE:-0} -eq 1 ]]; then
+      DSR_WINE_MODE="${RENDER_W}x${RENDER_H}"
+      SCALE="$(scale_for_preset "$PRESET")"
+      RENDER_CLI=0
+      echo "edgerun: DSR ${DSR_WINE_MODE} listed for Proton; layer scale=${SCALE} until in-game 4K is selected" >&2
+    else
+      echo "edgerun: DSR / supersampling active: render ${RENDER_W}x${RENDER_H} → display ${OUT_W}x${OUT_H} (SSAA, scale=$SCALE)" >&2
+    fi
   else
     echo "edgerun: manual render ${RENDER_W}x${RENDER_H} → output ${OUT_W}x${OUT_H} (scale=$SCALE)" >&2
   fi
@@ -1043,6 +1405,23 @@ if [[ $HYBRID -eq 1 ]]; then
   fi
   if [[ "$UPSCALER" == "edge" || "$UPSCALER" == "nis" || "$UPSCALER" == "fsr1" ]]; then
     FSR=1; NATIVE=0
+  fi
+fi
+
+# Longshot: dual-GPU round-trip keeps NVIDIA present-gate coherent; iGPU still runs Edge.
+# Opaque one-way (--hybrid / --one-way): disable present gate so the NVIDIA timeline
+# is not held waiting on a Vega WSI the gate cannot see.
+if [[ $LONGSHOT_TITLE -eq 1 ]]; then
+  unset RX_VK_TEX_MAX_DIM RX_VK_TEX_SKIP_MB RX_VK_TEX_MAX_MB RX_VK_VRAM_MB \
+        RX_VK_COMPACT HOS_DYNRES 2>/dev/null || true
+  export RX_VK_PACE="${RX_VK_PACE:-0}"
+  export RX_VK_WAIT_GPU="${RX_VK_WAIT_GPU:-0}"
+  export HOS_OUTPUT_RES="${HOS_OUTPUT_RES:-1920x1080}"
+  if [[ "$ONE_WAY" == "1" || $HYBRID -eq 1 ]]; then
+    export RX_VK_PRESENT_GATE="${RX_VK_PRESENT_GATE:-0}"
+    echo "edgerun: Longshot one-way/hybrid → RX_VK_PRESENT_GATE=0 (opaque iGPU WSI)" >&2
+  else
+    echo "edgerun: Longshot dual-GPU → round-trip (dGPU present; iGPU Edge)" >&2
   fi
 fi
 
@@ -1180,12 +1559,27 @@ export PRESSURE_VESSEL_FILESYSTEMS_RW="${_pv_rw}${PRESSURE_VESSEL_FILESYSTEMS_RW
 export STEAM_COMPAT_MOUNTS="${HOME}/.local${STEAM_COMPAT_MOUNTS:+:$STEAM_COMPAT_MOUNTS}"
 unset _pv_rw
 if [[ $SKIP_LAYER -eq 1 ]]; then
-  unset ENABLE_XFSR 2>/dev/null || true
+  unset ENABLE_XFSR ENABLE_EDGESCALE 2>/dev/null || true
   export DISABLE_XFSR=1
+  export DISABLE_EDGESCALE=1
   export XFSR_FSR=0
 else
-  export ENABLE_XFSR=1
-  unset DISABLE_XFSR 2>/dev/null || true
+  # Only ONE implicit-layer enable bit. Both VkLayer_XFSR.json and
+  # VkLayer_EdgeScale.json point at the same .so — enabling both inserts the
+  # layer twice and GetInstanceProcAddr returns our own hooks (Hookshot Play:
+  # black window hung before vk device enum / CreateInstance recursion).
+  if [[ -f "${HOME}/.local/share/vulkan/implicit_layer.d/VkLayer_EdgeScale.json" ]] ||
+     [[ -f "${LAYER_DIR:-}/VkLayer_EdgeScale.json" ]]; then
+    export ENABLE_EDGESCALE=1
+    unset ENABLE_XFSR 2>/dev/null || true
+    export DISABLE_XFSR=1
+    unset DISABLE_EDGESCALE 2>/dev/null || true
+  else
+    export ENABLE_XFSR=1
+    unset ENABLE_EDGESCALE 2>/dev/null || true
+    unset DISABLE_XFSR 2>/dev/null || true
+    export DISABLE_EDGESCALE=1
+  fi
 fi
 # Do not set VK_LOADER_LAYERS_ENABLE by default — a failed dlopen then aborts
 # CreateInstance (black screen / instant exit) instead of skipping the layer.
@@ -1303,10 +1697,12 @@ if [[ $SKIP_LAYER -eq 0 && $OFFLOAD -eq 1 && "$ONE_WAY" != "0" ]]; then
 fi
 # Do NOT inherit ambient XFSR_IGPU_PRESENT=force from the shell — that silently
 # enables one-way + offload and SIGSEGVs with MangoHud on NVIDIA.
+# Publish both EDGESCALE_* and XFSR_* — the layer prefers EDGESCALE_ when set.
 if [[ $ONE_WAY_CLI -eq 1 ]]; then
   export XFSR_IGPU_PRESENT="$ONE_WAY"
+  export EDGESCALE_IGPU_PRESENT="$ONE_WAY"
 else
-  unset XFSR_IGPU_PRESENT 2>/dev/null || true
+  unset XFSR_IGPU_PRESENT EDGESCALE_IGPU_PRESENT 2>/dev/null || true
 fi
 # Always publish scale. Absolute DISPLAY/RENDER seeds:
 # - Vulkan / Proton / DXVK (non-Zink): always seed from detected display. Titles like
@@ -1315,9 +1711,13 @@ fi
 # - Zink: only when the user (or gamescope nest) pinned --output/--render — a
 #   monitor-sized auto hint makes windowed GL present at the wrong extent
 #   (postage stamp / image does not fill the window).
+# - --native (no --output): do not seed a fixed monitor size — follow the real
+#   surface so dragging between 16:9 and 16:10 panels keeps the correct aspect.
 export XFSR_SCALE="$SCALE"
 _seed_abs=0
-if [[ $OUT_CLI -eq 1 || $RENDER_CLI -eq 1 || $USE_GAMESCOPE -eq 1 ]]; then
+if [[ $NATIVE -eq 1 && $OUT_CLI -eq 0 && $RENDER_CLI -eq 0 && $USE_GAMESCOPE -eq 0 ]]; then
+  _seed_abs=0
+elif [[ $OUT_CLI -eq 1 || $RENDER_CLI -eq 1 || $USE_GAMESCOPE -eq 1 ]]; then
   _seed_abs=1
 elif [[ $USE_ZINK -eq 0 ]]; then
   _seed_abs=1
@@ -1342,6 +1742,9 @@ else
         XFSR_RENDER_W XFSR_RENDER_H 2>/dev/null || true
 fi
 unset _seed_abs
+
+# SDL fullscreen index is pinned later — after Wayland/X11 WSI is finalized
+# (X11 and Wayland reorder SDL display indices on multi-monitor).
 if [[ -n "$CAPS_SHRINK" ]]; then
   export XFSR_CAPS_SHRINK="$CAPS_SHRINK"
 fi
@@ -1399,7 +1802,10 @@ _gs=""
 if [[ $SKIP_LAYER -eq 1 ]]; then
   echo "edgerun: gamescope path (no Vulkan layer) preset=$PRESET scale=$SCALE mode=$_mode${_sv}${_gs}${_fan_msg}" >&2
 else
-  echo "edgerun: layer ${LAYER_DIR} (ENABLE_XFSR=1 preset=$PRESET scale=$SCALE mode=$_mode offload=$OFFLOAD${_ow_msg}${_hy}${_sv}${_gs}${_fan_msg})" >&2
+  _en="ENABLE_EDGESCALE=1"
+  [[ -n "${ENABLE_XFSR:-}" && "${ENABLE_XFSR}" != "0" && -z "${ENABLE_EDGESCALE:-}" ]] && _en="ENABLE_XFSR=1"
+  echo "edgerun: layer ${LAYER_DIR} (${_en} preset=$PRESET scale=$SCALE mode=$_mode offload=$OFFLOAD${_ow_msg}${_hy}${_sv}${_gs}${_fan_msg})" >&2
+  unset _en
 fi
 unset _ow_msg _mode _hy _sv _gs _fan_msg
 if [[ $OFFLOAD -eq 1 && $PREFER_DGPU -eq 0 ]]; then
@@ -1474,6 +1880,8 @@ if [[ $USE_ZINK -eq 1 ]]; then
   # Remap glViewport/glScissor from window size → render size (layer FSR only).
   if [[ ${SKIP_GL_SHIM:-0} -eq 1 ]]; then
     echo "xfsr-run: Zink without xfsr shim (gamescope owns ${RENDER_W}x${RENDER_H})." >&2
+  elif command_looks_proton "$@"; then
+    echo "xfsr-run: Proton/Wine detected — skipping xfsr_gl_shim (Wine manages windows & viewports)." >&2
   else
     SHIM=""
     # Prefer the shim next to the layer we are loading (dev build / --layer-dir),
@@ -1521,11 +1929,30 @@ else
     echo "xfsr-run: gamescope nest — keeping session Wayland (nested Xwayland GL is broken on NVIDIA)." >&2
   elif [[ -n "${WAYLAND_DISPLAY:-}" && -n "${DISPLAY:-}" && $_keep_wl -eq 0 ]]; then
     unset WAYLAND_DISPLAY WAYLAND_SOCKET
+    # Native SDL (Hookshot): pin the X11 driver so fullscreen index matches the
+    # probe. Proton/Wine must keep the default driver — SDL_VIDEODRIVER=x11 made
+    # CoD4/DXVK exit right after the first present.
+    if [[ ${PROTON_TITLE:-0} -eq 0 ]]; then
+      export SDL_VIDEODRIVER=x11
+    fi
     echo "xfsr-run: Vulkan FSR prefers X11 — cleared WAYLAND_DISPLAY (XFSR_VK_WAYLAND=1 to keep)." >&2
   elif [[ -n "${WAYLAND_DISPLAY:-}" && $_keep_wl -eq 1 ]]; then
     echo "xfsr-run: keeping Wayland for Vulkan (XFSR_VK_WAYLAND=1 / wayland binary)." >&2
   fi
   unset _keep_wl
+fi
+
+# Shared monitor target for both stacks; different *pin* mechanisms:
+# - Proton/DXVK: XFSR_DISPLAY_EXTENT (+ DSR aspect align) only — clear ambient SDL pins.
+# - Native SDL (Hookshot / --monitor): SDL_VIDEO_FULLSCREEN_DISPLAY via probe.
+if [[ ${PROTON_TITLE:-0} -eq 1 ]]; then
+  unset SDL_VIDEO_FULLSCREEN_DISPLAY SDL_VIDEO_DISPLAY SDL_HINT_VIDEO_DISPLAY_PRIORITY 2>/dev/null || true
+  if [[ "${SDL_VIDEODRIVER:-}" == "x11" ]]; then
+    unset SDL_VIDEODRIVER 2>/dev/null || true
+  fi
+  echo "edgerun: Proton display ${OUT_W}x${OUT_H}${MONITOR_NAME:+ ($MONITOR_NAME)} via XFSR_DISPLAY_EXTENT (SDL pin off)" >&2
+else
+  pin_sdl_fullscreen_display "$OUT_W" "$OUT_H" "$MONITOR_NAME"
 fi
 
 # Dual-GPU: keep both ICDs visible (do not set VK_ICD_FILENAMES to one GPU).
@@ -1537,9 +1964,11 @@ if [[ $PREFER_DGPU -eq 1 ]]; then
   if [[ $PRINT_ONLY -eq 0 ]] && command -v nvidia-smi >/dev/null 2>&1; then
     _has_nv_pci=0
     for _vfile in /sys/bus/pci/devices/*/vendor; do
-      if [[ -r "$_vfile" ]] && grep -qi "0x10de" "$_vfile" 2>/dev/null; then
-        _has_nv_pci=1
-        break
+      if [[ -r "$_vfile" ]] && read -r _v < "$_vfile" 2>/dev/null; then
+        if [[ "${_v,,}" == *"10de"* ]]; then
+          _has_nv_pci=1
+          break
+        fi
       fi
     done
     if [[ $_has_nv_pci -eq 1 ]]; then
@@ -1609,10 +2038,148 @@ fi
 # injects the render size into EnumDisplaySettings so D3D9/D3D11 games (CoD4) can pick
 # 3840x2160 in-game on a 1080p panel; Proton's fullscreen hack then presents it on the
 # real 1080p window and EdgeScale sharpens / offloads the final image.
-if [[ $RENDER_CLI -eq 1 ]] && (( RENDER_W > OUT_W || RENDER_H > OUT_H )); then
+# DSR_WINE_MODE is set when Proton keeps layer scale in the upscale range (safe boot).
+if [[ -n "${DSR_WINE_MODE}" ]] || { [[ $RENDER_CLI -eq 1 ]] && (( RENDER_W > OUT_W || RENDER_H > OUT_H )); }; then
   export WINE_FULLSCREEN_FSR="${WINE_FULLSCREEN_FSR:-1}"
-  export WINE_FULLSCREEN_FSR_CUSTOM_MODE="${WINE_FULLSCREEN_FSR_CUSTOM_MODE:-${RENDER_W}x${RENDER_H}}"
+  if [[ -n "${DSR_WINE_MODE}" ]]; then
+    export WINE_FULLSCREEN_FSR_CUSTOM_MODE="${WINE_FULLSCREEN_FSR_CUSTOM_MODE:-$DSR_WINE_MODE}"
+  else
+    export WINE_FULLSCREEN_FSR_CUSTOM_MODE="${WINE_FULLSCREEN_FSR_CUSTOM_MODE:-${RENDER_W}x${RENDER_H}}"
+  fi
   echo "edgerun: DSR mode ${WINE_FULLSCREEN_FSR_CUSTOM_MODE} exposed to Proton — select it in the game's video settings." >&2
+fi
+
+# CoD4 / IW3 ignore Vulkan caps-shrink. Resolution is r_mode "WxH" from D3D9's
+# enumerated modes (vanilla iw3sp/iw3mp does NOT support r_mode "-1" + r_customwidth
+# and falls back to 640x480 when given -1).
+#
+# CRITICAL: never +set a Wine-only DSR size (e.g. 3840x2160) as r_mode. If that mode
+# is missing from EnumDisplaySettings at init, IW3 falls back to 640x480 / 1440x1080
+# (4:3) even when aspect is widescreen. Boot at panel-native size; DSR custom modes
+# stay listed via WINE_FULLSCREEN_FSR_CUSTOM_MODE for in-game selection.
+if [[ ${PROTON_TITLE:-0} -eq 1 && ${COD4_TITLE:-0} -eq 1 ]]; then
+  # Always force a real panel mode (guaranteed present) so aspect stays widescreen.
+  _cod_rw="$OUT_W"
+  _cod_rh="$OUT_H"
+  if [[ "$OUT_W" -lt 64 || "$OUT_H" -lt 64 ]]; then
+    _cod_rw=1920
+    _cod_rh=1080
+  fi
+
+  if [[ -n "$_cod_rw" && -n "$_cod_rh" ]]; then
+    _cod_patched=0
+    _cod_cfgs=()
+    _cod_add_cfgs() {
+      local _root="$1"
+      [[ -d "$_root" ]] || return 0
+      while IFS= read -r -d '' _f; do
+        _cod_cfgs+=("$_f")
+      done < <(find "$_root" -type f \
+        \( -iname 'config.cfg' -o -iname 'config_mp.cfg' -o -iname 'config_sp.cfg' \) \
+        -print0 2>/dev/null)
+    }
+    if [[ -n "${STEAM_COMPAT_DATA_PATH:-}" && -d "${STEAM_COMPAT_DATA_PATH}/pfx" ]]; then
+      _cod_add_cfgs "${STEAM_COMPAT_DATA_PATH}/pfx"
+    fi
+    for _arg in "$@"; do
+      case "$_arg" in
+        *iw3mp.exe|*iw3sp.exe|*iw3mp|*iw3sp|*COD4X*)
+          _cod_root="$(dirname -- "$_arg" 2>/dev/null || true)"
+          _cod_add_cfgs "${_cod_root}/players"
+          _cod_add_cfgs "${_cod_root}/main"
+          # Parent install (Steam common/…/Call of Duty 4)
+          _cod_add_cfgs "$(dirname -- "${_cod_root}" 2>/dev/null)/players"
+          ;;
+      esac
+    done
+    # Match CoD4's aspect enum to the panel (auto often picks 4:3 → 1440x1080).
+    # IW3 enum indices (single-token — REQUIRED for +set through Wine/Proton, which
+    # flattens argv and splits "wide 16:9" into two tokens → invalid aspect → 4:3):
+    #   0=auto  1=standard  2=wide 16:10  3=wide 16:9
+    _cod_ar=3
+    _cod_ar_label="wide 16:9"
+    if awk -v w="$OUT_W" -v h="$OUT_H" 'BEGIN{
+      r=w/h; exit !((r>1.58 && r<1.62))
+    }'; then
+      _cod_ar=2
+      _cod_ar_label="wide 16:10"
+    elif awk -v w="$OUT_W" -v h="$OUT_H" 'BEGIN{
+      r=w/h; exit !((r>1.76 && r<1.80))
+    }'; then
+      _cod_ar=3
+      _cod_ar_label="wide 16:9"
+    elif awk -v w="$OUT_W" -v h="$OUT_H" 'BEGIN{
+      r=w/h; exit !((r>1.32 && r<1.35))
+    }'; then
+      _cod_ar=1
+      _cod_ar_label="standard"
+    fi
+    _cod_set_cvar() {
+      # $1=file $2=cvar $3=value — replace any seta/set line (quoted or not).
+      local _cfg="$1" _cv="$2" _val="$3"
+      if grep -qiE "^seta?[[:space:]]+${_cv}[[:space:]]" "$_cfg" 2>/dev/null; then
+        sed -i -E "s|^[Ss][Ee][Tt][Aa]?[[:space:]]+${_cv}[[:space:]]+.*|seta ${_cv} \"${_val}\"|" "$_cfg" 2>/dev/null || true
+      else
+        printf '\nseta %s "%s"\n' "$_cv" "$_val" >> "$_cfg" 2>/dev/null || true
+      fi
+    }
+    for _f in "${_cod_cfgs[@]:-}"; do
+      [[ -f "$_f" && -w "$_f" ]] || continue
+      # Aspect first — IW3 picks mode list from aspect before applying r_mode.
+      _cod_set_cvar "$_f" r_aspectRatio "$_cod_ar"
+      _cod_set_cvar "$_f" r_mode "${_cod_rw}x${_cod_rh}"
+      _cod_set_cvar "$_f" r_fullscreen "1"
+      # Strip known-bad / DSR-only mode strings that fallback to 640x480/4:3 when missing.
+      sed -i -E '/^[Ss][Ee][Tt][Aa]?[[:space:]]+r_mode[[:space:]]+"?(1440x1080|1280x960|1024x768|800x600|640x480|3840x2160|3840x2400|-1)"?/d' \
+        "$_f" 2>/dev/null || true
+      _cod_set_cvar "$_f" r_mode "${_cod_rw}x${_cod_rh}"
+      _cod_patched=1
+      if ! grep -qiE "^seta[[:space:]]+r_mode[[:space:]]+\"?${_cod_rw}x${_cod_rh}\"?" "$_f" 2>/dev/null; then
+        echo "edgerun: warning: failed to force r_mode ${_cod_rw}x${_cod_rh} in $_f" >&2
+      fi
+    done
+    # Drop user Steam-launch +set r_aspectRatio / r_mode that break parsing
+    # ("wide 16:9" splits; forcing missing 4K → 640x480). edgerun re-adds clean ones.
+    _cod_new_args=()
+    _cod_i=1
+    while ((_cod_i <= $#)); do
+      _arg="${!_cod_i}"
+      if [[ "$_arg" == "+set" ]]; then
+        _cod_j=$((_cod_i + 1))
+        _cod_k=$((_cod_i + 2))
+        _cod_cv="${!_cod_j-}"
+        if [[ "$_cod_cv" == "r_aspectRatio" ]]; then
+          _cod_i=$((_cod_i + 3))
+          _cod_next="${!_cod_i-}"
+          if [[ "$_cod_next" == "16:9" || "$_cod_next" == "16:10" ]]; then
+            _cod_i=$((_cod_i + 1))
+          fi
+          continue
+        fi
+        if [[ "$_cod_cv" == "r_mode" || "$_cod_cv" == "r_fullscreen" ]]; then
+          _cod_i=$((_cod_i + 3))
+          continue
+        fi
+      fi
+      _cod_new_args+=("$_arg")
+      _cod_i=$((_cod_i + 1))
+    done
+    set -- "${_cod_new_args[@]}"
+    # +set last so they win over cfg reload. Numeric aspect only — never "wide 16:9".
+    set -- "$@" +set r_aspectRatio "$_cod_ar" +set r_mode "${_cod_rw}x${_cod_rh}" +set r_fullscreen 1
+    _cod_patched=1
+    if [[ $_cod_patched -eq 1 ]]; then
+      if [[ -n "${DSR_WINE_MODE:-}" ]]; then
+        echo "edgerun: CoD4 boot ${_cod_rw}x${_cod_rh} (${_cod_ar_label}); DSR ${DSR_WINE_MODE} listed in video options" >&2
+      else
+        echo "edgerun: CoD4 res ${_cod_rw}x${_cod_rh} (r_mode, ${_cod_ar_label}; Edge → ${OUT_W}x${OUT_H})" >&2
+      fi
+    fi
+    unset _cod_patched _cod_cfgs _f _arg _cod_root _cod_ar _cod_ar_label
+    unset _cod_new_args _cod_i _cod_j _cod_k _cod_cv _cod_next
+    unset -f _cod_set_cvar _cod_add_cfgs 2>/dev/null || true
+  fi
+  unset _cod_rw _cod_rh
 fi
 
 # An empty VK_ICD_FILENAMES / VK_DRIVER_FILES means "no drivers" to the loader.
@@ -1859,8 +2426,10 @@ wrap_gamescope() {
     if [[ -n "$_gs_layer_dir" ]]; then
       _gs_env+=(
         "VK_ADD_IMPLICIT_LAYER_PATH=${_gs_layer_dir}"
-        "ENABLE_XFSR=1"
-        "DISABLE_XFSR="
+        "ENABLE_EDGESCALE=1"
+        "ENABLE_XFSR="
+        "DISABLE_XFSR=1"
+        "DISABLE_EDGESCALE="
         "XFSR_FSR=0"
         "XFSR_CAPS_SHRINK=0"
         "XFSR_OFFLOAD=0"

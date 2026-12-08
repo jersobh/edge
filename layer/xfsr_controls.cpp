@@ -31,6 +31,7 @@
 namespace xfsr_ctrl {
 
 std::atomic<uint64_t> g_presentFrames{0};
+std::atomic<bool> g_vramSpoofSuspended{false};
 
 namespace {
 
@@ -182,7 +183,13 @@ struct Runtime {
     Upscaler upscaler = Upscaler::Fsr1;
     float edgeSharpness = 0.60f;
     bool edgePerf = false;
-    int edgeMode = 0; // 0=quality, 1=perf, 2=nearest
+    int edgeMode = 0; // 0=quality, 1=perf, 2=nearest, 3=competitive, 4=quality-hq
+    int preferredEdgeMode = 0; // quality/quality-hq for adaptive restore
+    bool edgeModeAdapted = false; // true when adaptive forced perf
+    bool vramPressure = false;
+    int vramPressureHits = 0; // consecutive samples over threshold
+    bool vramPressureActed = false; // one-shot remediation this session
+    std::chrono::steady_clock::time_point lastVramPressureToast{};
     FanMode fanMode = FanMode::Auto;
     int fanPct = -1; // -1 for auto, 0..100 for fixed/custom
     std::chrono::steady_clock::time_point lastAutoOptChange{};
@@ -423,10 +430,12 @@ struct GpuMetric {
     int loadPct = -1;
     int tempC = -1;
     int vramUsedMb = -1;
+    int vramTotalMb = -1;
     bool isNvidia = false;
     char busyPath[320] = "";
     char tempPath[660] = "";
     char vramPath[320] = "";
+    char vramTotalPath[320] = "";
 };
 
 struct HudMetrics {
@@ -494,7 +503,7 @@ struct NvmlContext {
         }
     }
 
-    bool sample(int& outLoad, int& outTemp, int& outUsedMb) {
+    bool sample(int& outLoad, int& outTemp, int& outUsedMb, int& outTotalMb) {
         if (!ready || !dev) return false;
         if (getRates) {
             Rates r{};
@@ -508,6 +517,7 @@ struct NvmlContext {
             Mem m{};
             if (getMem(dev, &m) == 0) {
                 outUsedMb = static_cast<int>(m.used / (1024ULL * 1024ULL));
+                outTotalMb = static_cast<int>(m.total / (1024ULL * 1024ULL));
             }
         }
         return true;
@@ -606,6 +616,8 @@ void discoverGpus() {
                           "/sys/class/drm/%s/device/gpu_busy_percent", name);
             std::snprintf(g.vramPath, sizeof(g.vramPath),
                           "/sys/class/drm/%s/device/mem_info_vram_used", name);
+            std::snprintf(g.vramTotalPath, sizeof(g.vramTotalPath),
+                          "/sys/class/drm/%s/device/mem_info_vram_total", name);
 
             char hwmon[384];
             std::snprintf(hwmon, sizeof(hwmon), "/sys/class/drm/%s/device/hwmon", name);
@@ -698,6 +710,79 @@ void discoverCpuTemp() {
 #endif
 }
 
+void armToastLocked(const char* msg);
+void applyEdgeModeLocked(int mode, bool fromAdaptive = false);
+void setScaleLocked(float newScale, bool requestRecreate, bool fromAdaptive);
+
+// dGPU VRAM full + low util ≈ thrashing (host spill / oversubscription), not GPU-bound.
+void tickVramPressureLocked(std::chrono::steady_clock::time_point now) {
+    const char* dis = xfsrEnv("EDGESCALE_VRAM_PRESSURE", "XFSR_VRAM_PRESSURE");
+    if (dis && dis[0] == '0') return;
+
+    int used = -1, total = -1, load = -1;
+    for (int i = 0; i < g_metrics.gpuN; ++i) {
+        const auto& g = g_metrics.gpus[i];
+        if (std::strcmp(g.tag, "dGPU") != 0) continue;
+        used = g.vramUsedMb;
+        total = g.vramTotalMb;
+        load = g.loadPct;
+        break;
+    }
+    if (used < 0 || total < 512) return;
+
+    const int freeMb = total - used;
+    const bool nearlyFull = (freeMb <= 128) || (used * 100 >= total * 94);
+    const bool lowUtil = (load >= 0 && load <= 55);
+    const bool pressure = nearlyFull && lowUtil;
+
+    if (!pressure) {
+        g_rt.vramPressureHits = 0;
+        return;
+    }
+    ++g_rt.vramPressureHits;
+    if (g_rt.vramPressureHits < 2) return; // need two consecutive metric samples (~1s)
+
+    g_rt.vramPressure = true;
+    g_vramSpoofSuspended.store(true, std::memory_order_relaxed);
+
+    const auto sinceToast =
+        std::chrono::duration<float>(now - g_rt.lastVramPressureToast).count();
+    if (sinceToast > 45.f || g_rt.lastVramPressureToast.time_since_epoch().count() == 0) {
+        g_rt.lastVramPressureToast = now;
+        if (g_rt.offload && g_rt.oneWay) {
+            armToastLocked("VRAM full — restart with --no-offload; spoof/spill off");
+        } else if (g_rt.offload) {
+            armToastLocked("VRAM full — same-GPU; spoof/spill suspended");
+        } else {
+            armToastLocked("VRAM full — lower textures/preset; spoof/spill suspended");
+        }
+        std::fprintf(stderr,
+                     "[edgescale] VRAM pressure: dGPU %d/%d MB used, load=%d%% — "
+                     "suspending spoof/spill\n",
+                     used, total, load);
+    }
+
+    if (g_rt.vramPressureActed) return;
+    g_rt.vramPressureActed = true;
+
+    // Round-trip offload can drop live; hybrid/one-way needs restart (WSI).
+    if (g_rt.offload && !g_rt.oneWay) {
+        g_rt.offload = false;
+        setenv("XFSR_OFFLOAD", "0", 1);
+        g_rt.reconfigureOffload = true;
+    }
+
+    // Prefer cheaper Edge path while thrashing.
+    if (g_rt.upscaler == Upscaler::Edge && (g_rt.edgeMode == 0 || g_rt.edgeMode == 4)) {
+        applyEdgeModeLocked(1, true);
+    }
+
+    // If adaptive is on, yank scale harder toward lower render cost.
+    if (g_rt.adaptive) {
+        setScaleLocked(g_rt.scale + 0.35f, true, true);
+    }
+}
+
 void sampleMetricsLocked() {
     const auto now = std::chrono::steady_clock::now();
     if (!g_metricInited) {
@@ -726,7 +811,7 @@ void sampleMetricsLocked() {
     for (int i = 0; i < g_metrics.gpuN; ++i) {
         auto& g = g_metrics.gpus[i];
         if (g.isNvidia) {
-            g_nvml.sample(g.loadPct, g.tempC, g.vramUsedMb);
+            g_nvml.sample(g.loadPct, g.tempC, g.vramUsedMb, g.vramTotalMb);
         } else {
             if (g.busyPath[0]) {
                 const int pct = readSysInt(g.busyPath);
@@ -740,9 +825,15 @@ void sampleMetricsLocked() {
                 const unsigned long long v = readSysUll(g.vramPath);
                 if (v > 0) g.vramUsedMb = static_cast<int>(v / (1024ULL * 1024ULL));
             }
+            if (g.vramTotalPath[0]) {
+                const unsigned long long t = readSysUll(g.vramTotalPath);
+                if (t > 0) g.vramTotalMb = static_cast<int>(t / (1024ULL * 1024ULL));
+            }
         }
     }
 #endif
+
+    tickVramPressureLocked(now);
 
     // Auto-Optimized fan control: react to peak temperature across CPU and all GPUs
     if (g_rt.fanMode == FanMode::AutoOpt && g_fanWorker.hasNbfc) {
@@ -846,8 +937,9 @@ void formatStatusLocked(char* out, size_t n) {
 
     char upscalerBuf[64] = "";
     if (g_rt.upscaler == Upscaler::Edge) {
-        const char* em = (g_rt.edgeMode == 3) ? "comp" :
-                         ((g_rt.edgeMode == 2) ? "nn" : (g_rt.edgePerf ? "perf" : "qual"));
+        const char* em = (g_rt.edgeMode == 4) ? "hq" :
+                         ((g_rt.edgeMode == 3) ? "comp" :
+                         ((g_rt.edgeMode == 2) ? "nn" : (g_rt.edgePerf ? "perf" : "qual")));
         std::snprintf(upscalerBuf, sizeof(upscalerBuf), "edge:%s (CAS:%.2f)", em, g_rt.edgeSharpness);
     } else if (g_rt.upscaler == Upscaler::Nis) {
         std::snprintf(upscalerBuf, sizeof(upscalerBuf), "NIS");
@@ -967,6 +1059,60 @@ void armToastLocked(const char* msg) {
     }
     g_rt.toastUntil = std::chrono::steady_clock::now() + std::chrono::seconds(3);
     std::fprintf(stderr, "[xfsr] %s\n", g_rt.toast);
+}
+
+const char* edgeModeEnvName(int mode) {
+    switch (mode) {
+    case 1:
+        return "perf";
+    case 2:
+        return "nearest";
+    case 3:
+        return "competitive";
+    case 4:
+        return "quality-hq";
+    default:
+        return "quality";
+    }
+}
+
+const char* edgeModeToast(int mode) {
+    switch (mode) {
+    case 1:
+        return "edge perf (lite)";
+    case 2:
+        return "edge nearest (pixel art)";
+    case 3:
+        return "edge competitive (lowest latency)";
+    case 4:
+        return "edge quality-hq (Di Zenzo)";
+    default:
+        return "edge quality";
+    }
+}
+
+void applyEdgeModeLocked(int mode, bool fromAdaptive) {
+    if (mode < 0) mode = 0;
+    if (mode > 4) mode = 0;
+    g_rt.edgeMode = mode;
+    g_rt.edgePerf = (mode == 1);
+    if (mode == 0 || mode == 4) {
+        g_rt.preferredEdgeMode = mode;
+        if (!fromAdaptive) g_rt.edgeModeAdapted = false;
+    }
+    if (mode == 1 && fromAdaptive) g_rt.edgeModeAdapted = true;
+    if ((mode == 2 || mode == 3) && !fromAdaptive) {
+        g_rt.edgeModeAdapted = false;
+    }
+    setenv("EDGESCALE_EDGE_MODE", edgeModeEnvName(mode), 1);
+    setenv("XFSR_EDGE_MODE", edgeModeEnvName(mode), 1);
+}
+
+// F2 / toggle: quality ↔ perf only (nearest / competitive / hq via explicit command).
+void toggleEdgeQualityPerfLocked() {
+    const int next = (g_rt.edgeMode == 1) ? 0 : 1;
+    applyEdgeModeLocked(next);
+    armToastLocked(edgeModeToast(next));
 }
 
 void setFanModeLocked(FanMode mode, int customPct = -1) {
@@ -1253,6 +1399,26 @@ void tickAdaptiveLocked() {
     const float err = (g_rt.emaFtMs - targetMs) / targetMs;
     // Deadband — already near target.
     if (std::fabs(err) < 0.06f) return;
+
+    // Prefer dropping Edge quality→perf before yanking render scale (no recreate).
+    // Skip when user forced nearest/competitive.
+    const bool edgeAdaptOk = g_rt.upscaler == Upscaler::Edge && g_rt.edgeMode != 2 &&
+                             g_rt.edgeMode != 3;
+    if (edgeAdaptOk && err > 0.f && (g_rt.edgeMode == 0 || g_rt.edgeMode == 4)) {
+        applyEdgeModeLocked(1, true);
+        g_rt.lastScaleChange = now;
+        armToastLocked("adaptive edge perf");
+        return;
+    }
+    if (edgeAdaptOk && err < 0.f && g_rt.edgeModeAdapted && g_rt.edgeMode == 1 &&
+        (g_rt.preferredEdgeMode == 0 || g_rt.preferredEdgeMode == 4)) {
+        applyEdgeModeLocked(g_rt.preferredEdgeMode, false);
+        g_rt.lastScaleChange = now;
+        armToastLocked(g_rt.preferredEdgeMode == 4 ? "adaptive edge quality-hq"
+                                                   : "adaptive edge quality");
+        return;
+    }
+
     // Asymmetric: drop resolution faster than we restore quality.
     float step = err * 0.18f;
     if (step > 0.12f) step = 0.12f;
@@ -1471,16 +1637,7 @@ void applyHotkeyActions(const KeyBits& cur, const KeyBits& prev, HotkeyMode mode
         }
         if (rise(cur.home, prev.home)) {
             if (g_rt.upscaler == Upscaler::Edge) {
-                g_rt.edgeMode = (g_rt.edgeMode + 1) % 4;
-                g_rt.edgePerf = (g_rt.edgeMode == 1);
-                const char* mname = (g_rt.edgeMode == 3) ? "competitive" :
-                                    ((g_rt.edgeMode == 2) ? "nearest" : (g_rt.edgeMode == 1 ? "perf" : "quality"));
-                setenv("EDGESCALE_EDGE_MODE", mname, 1);
-                setenv("XFSR_EDGE_MODE", mname, 1);
-                const char* label = (g_rt.edgeMode == 3) ? "edge competitive (lowest latency)" :
-                                    ((g_rt.edgeMode == 2) ? "edge nearest (pixel art)" :
-                                    (g_rt.edgeMode == 1 ? "edge perf (lite)" : "edge quality"));
-                armToastLocked(label);
+                toggleEdgeQualityPerfLocked();
             } else {
                 g_rt.rcas = !g_rt.rcas;
                 armToastLocked(g_rt.rcas ? "RCAS on" : "RCAS off (EASU only)");
@@ -1545,16 +1702,7 @@ void applyHotkeyActions(const KeyBits& cur, const KeyBits& prev, HotkeyMode mode
     }
     if (rise(cur.f2, prev.f2)) {
         if (g_rt.upscaler == Upscaler::Edge) {
-            g_rt.edgeMode = (g_rt.edgeMode + 1) % 4;
-            g_rt.edgePerf = (g_rt.edgeMode == 1);
-            const char* mname = (g_rt.edgeMode == 3) ? "competitive" :
-                                ((g_rt.edgeMode == 2) ? "nearest" : (g_rt.edgeMode == 1 ? "perf" : "quality"));
-            setenv("EDGESCALE_EDGE_MODE", mname, 1);
-            setenv("XFSR_EDGE_MODE", mname, 1);
-            const char* label = (g_rt.edgeMode == 3) ? "edge competitive (lowest latency)" :
-                                ((g_rt.edgeMode == 2) ? "edge nearest (pixel art)" :
-                                (g_rt.edgeMode == 1 ? "edge perf (lite)" : "edge quality"));
-            armToastLocked(label);
+            toggleEdgeQualityPerfLocked();
         } else {
             g_rt.rcas = !g_rt.rcas;
             armToastLocked(g_rt.rcas ? "RCAS on" : "RCAS off (EASU only)");
@@ -1677,39 +1825,33 @@ void handleControlLineLocked(char* line) {
         }
     } else if (std::strcmp(cmd, "edge_mode") == 0) {
         bool set = false;
+        int mode = 0;
         if (!arg[0] || std::strcmp(arg, "toggle") == 0) {
-            g_rt.edgeMode = (g_rt.edgeMode + 1) % 4;
-            g_rt.edgePerf = (g_rt.edgeMode == 1);
+            toggleEdgeQualityPerfLocked();
+            set = false; // toast already armed
+        } else if (std::strcmp(arg, "quality-hq") == 0 || std::strcmp(arg, "quality_hq") == 0 ||
+                   std::strcmp(arg, "hq") == 0 || std::strcmp(arg, "4") == 0) {
+            mode = 4;
             set = true;
         } else if (std::strcmp(arg, "competitive") == 0 || std::strcmp(arg, "comp") == 0 ||
                    std::strcmp(arg, "esports") == 0 || std::strcmp(arg, "3") == 0) {
-            g_rt.edgeMode = 3;
-            g_rt.edgePerf = false;
+            mode = 3;
             set = true;
         } else if (std::strcmp(arg, "nearest") == 0 || std::strcmp(arg, "nn") == 0 ||
                    std::strcmp(arg, "pixel") == 0 || std::strcmp(arg, "2") == 0) {
-            g_rt.edgeMode = 2;
-            g_rt.edgePerf = false;
+            mode = 2;
             set = true;
         } else if (arg[0] == '1' || std::strcmp(arg, "perf") == 0 || std::strcmp(arg, "lite") == 0 ||
                    std::strcmp(arg, "edge-lite") == 0) {
-            g_rt.edgeMode = 1;
-            g_rt.edgePerf = true;
+            mode = 1;
             set = true;
-        } else if (arg[0] == '0' || std::strcmp(arg, "quality") == 0 || std::strcmp(arg, "hq") == 0) {
-            g_rt.edgeMode = 0;
-            g_rt.edgePerf = false;
+        } else if (arg[0] == '0' || std::strcmp(arg, "quality") == 0) {
+            mode = 0;
             set = true;
         }
         if (set) {
-            const char* mname = (g_rt.edgeMode == 3) ? "competitive" :
-                                ((g_rt.edgeMode == 2) ? "nearest" : (g_rt.edgeMode == 1 ? "perf" : "quality"));
-            setenv("EDGESCALE_EDGE_MODE", mname, 1);
-            setenv("XFSR_EDGE_MODE", mname, 1);
-            const char* label = (g_rt.edgeMode == 3) ? "edge competitive (lowest latency)" :
-                                ((g_rt.edgeMode == 2) ? "edge nearest (pixel art)" :
-                                (g_rt.edgeMode == 1 ? "edge perf (lite)" : "edge quality"));
-            armToastLocked(label);
+            applyEdgeModeLocked(mode);
+            armToastLocked(edgeModeToast(mode));
         }
     } else if (std::strcmp(cmd, "fsr") == 0) {
         if (arg[0] == '0')
@@ -2121,6 +2263,10 @@ void notePresented() {
     }
 }
 
+bool vramSpoofSuspended() {
+    return g_vramSpoofSuspended.load(std::memory_order_relaxed);
+}
+
 void publishPresentStatus(const char* mode, uint32_t renderW, uint32_t renderH,
                           uint32_t displayW, uint32_t displayH, uint32_t presents) {
     initFromEnv();
@@ -2273,21 +2419,27 @@ void initFromEnv() {
         if (v >= 0.f && v <= 1.f) g_rt.edgeSharpness = v;
     }
     if (const char* em = xfsrEnv("XFSR_EDGE_MODE", "CROSSVULKAN_EDGE_MODE")) {
-        if (std::strcmp(em, "competitive") == 0 || std::strcmp(em, "comp") == 0 ||
-            std::strcmp(em, "esports") == 0 || std::strcmp(em, "3") == 0) {
-            g_rt.edgeMode = 3;
-            g_rt.edgePerf = false;
+        int mode = -1;
+        if (std::strcmp(em, "quality-hq") == 0 || std::strcmp(em, "quality_hq") == 0 ||
+            std::strcmp(em, "hq") == 0 || std::strcmp(em, "4") == 0) {
+            mode = 4;
+        } else if (std::strcmp(em, "competitive") == 0 || std::strcmp(em, "comp") == 0 ||
+                   std::strcmp(em, "esports") == 0 || std::strcmp(em, "3") == 0) {
+            mode = 3;
         } else if (std::strcmp(em, "nearest") == 0 || std::strcmp(em, "nn") == 0 ||
-            std::strcmp(em, "pixel") == 0 || std::strcmp(em, "2") == 0) {
-            g_rt.edgeMode = 2;
-            g_rt.edgePerf = false;
+                   std::strcmp(em, "pixel") == 0 || std::strcmp(em, "2") == 0) {
+            mode = 2;
         } else if (em[0] == '1' || std::strcmp(em, "perf") == 0 || std::strcmp(em, "lite") == 0 ||
                    std::strcmp(em, "edge-lite") == 0) {
-            g_rt.edgeMode = 1;
-            g_rt.edgePerf = true;
-        } else if (em[0] == '0' || std::strcmp(em, "quality") == 0 || std::strcmp(em, "hq") == 0) {
-            g_rt.edgeMode = 0;
-            g_rt.edgePerf = false;
+            mode = 1;
+        } else if (em[0] == '0' || std::strcmp(em, "quality") == 0) {
+            mode = 0;
+        }
+        if (mode >= 0) {
+            g_rt.edgeMode = mode;
+            g_rt.edgePerf = (mode == 1);
+            if (mode == 0 || mode == 4) g_rt.preferredEdgeMode = mode;
+            g_rt.edgeModeAdapted = false;
         }
     }
 

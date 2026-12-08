@@ -22,7 +22,7 @@ Wrap your game launch in Steam with `edgerun %command%` to render lower and reco
 </p>
 <p align="center"><a href="https://youtu.be/JAZmOpItF34">Watch the demo on YouTube</a></p>
 
-**Current version:** [0.15.1](https://github.com/jersobh/edge/releases/tag/v0.15.1)  
+**Current version:** [0.16.0](https://github.com/jersobh/edge/releases/tag/v0.16.0)  
 *(Formerly known as `xfsr`; `xfsr-run` and `XFSR_*` env vars remain as aliases.)*
 
 **Documentation & Deep-Dive:**
@@ -333,7 +333,7 @@ To prevent conflicting with in-game actions (e.g. voting or weapon slots), EdgeS
 
 - **Shift+F10** (or **Pause**): **Pin / Unpin HUD Overlay**. *(The overlay is unpinned by default unless `EDGESCALE_OVERLAY=1` is set)*
 - **Shift+F1** (or **Insert**): Cycle scaling preset (`quality` 1.5× → `balanced` 1.7× → `performance` 2.0× → `ultra` 2.5×)
-- **Shift+F2** (or **Home**): Cycle EdgePass mode (`quality` → `perf` → `nearest` pixel art → `competitive` ultra-low latency) or toggle RCAS sharpening
+- **Shift+F2** (or **Home**): Toggle EdgePass `quality` ↔ `perf` (or RCAS when not on `edge`); use `--edge-mode` / control file for `nearest`, `competitive`, `quality-hq`
 - **Shift+F3** (or **PageUp**): Cycle spatial upscaler (`edge` → `fsr1` → `blit` → `nearest` → `nis`)
 - **Shift+F4** (or **Delete**): Toggle dual-GPU offload
 - **Shift+F5** (or **End**): Toggle one-way presentation
@@ -417,7 +417,7 @@ edgerun --layer-dir ./build --check
 | `--spoof-vram [SIZE]` | Spoof reported VRAM capacity (e.g. `8GB`, `12GB`, `auto`) and enable host RAM spilling |
 | `--blit` | Same scale, linear blit (no spatial upscaler) |
 | `--upscaler blit\|nearest\|nis\|edge\|fsr1` | Spatial upscaler (`nearest` = pixel art; `edge` = recommended) |
-| `--edge-mode quality\|perf\|nearest\|comp` | EdgePass mode: `quality` (sub-pixel tangent + CAS), `perf` (lite), `nearest` (2D pixel art), `comp` (sub-0.08ms esports) |
+| `--edge-mode quality\|perf\|nearest\|comp\|quality-hq` | EdgePass mode: `quality` (luma CR + tangent + CAS), `perf` (lite), `nearest` (2D), `comp` (lowest latency), `quality-hq` (Di Zenzo LDS) |
 | `--edge-sharpness 0..1` | EdgePass post-scale sharpen (default 0.60) |
 | `--lod-bias auto\|off\|<float>` | Negative mip LOD on app samplers (default `auto` = `-log2(scale)`) |
 | `--lod-bias-offset <float>` | Added to LOD bias (e.g. `-0.5`) |
@@ -469,7 +469,7 @@ To prevent games from misinterpreting in-game hotkeys (e.g. voting `F1`/`F2` or 
 | Shift Combo | Nav Cluster | Action |
 |-------------|-------------|--------|
 | **Shift+F1** | **Insert** | Cycle preset (**live** via swapchain recreate when the title handles `OUT_OF_DATE`) |
-| **Shift+F2** | **Home** | Toggle mode (**live**); on `edge`, cycles `quality` ↔ `perf` ↔ `nearest` ↔ `competitive` |
+| **Shift+F2** | **Home** | Toggle mode (**live**); on `edge`, toggles `quality` ↔ `perf` |
 | **Shift+F3** | **PageUp** | Cycle upscaler `edge` → `fsr1` → `blit` → `nearest` → `nis` (**live**) |
 | **Shift+F4** | **Delete** | Toggle offload same-GPU ↔ round-trip (**live**; brief hitch) |
 | **Shift+F5** | **End** | Toggle one-way preference (**restart** to move WSI) |
@@ -486,7 +486,7 @@ echo hotkeys nav > "$XDG_RUNTIME_DIR/edgescale-control"
 ```
 *(Legacy `$XDG_RUNTIME_DIR/xfsr-control` remains symlinked and fully functional).*
 
-Commands: `preset …`, `cycle_preset`, `rcas 0|1`, `edge_sharp 0..1`, `edge_mode quality|perf|nearest|competitive`,
+Commands: `preset …`, `cycle_preset`, `rcas 0|1`, `edge_sharp 0..1`, `edge_mode quality|perf|nearest|competitive|quality-hq`,
 `fsr 0|1`, `upscaler …`, `offload 0|1`, `one-way 0|1`, `fan auto|opt|balanced|max|quiet|<pct>`, `hotkeys shift|alt|ctrl|nav|bare|none`, `overlay 0|1`, `status`.
 `offload` applies live (round-trip); `one-way` needs a restart.
 
@@ -508,8 +508,13 @@ EdgeScale uses **`EDGESCALE_*`** (or `EDGE_*`) environment variables. Legacy **`
 | `EDGESCALE_COMPETITIVE=1` | Enable competitive mode: sub-0.08ms EdgePass, immediate WSI present, DXVK async/syncInterval=0 |
 | `EDGESCALE_PRESET` | Preset mode: `quality` (1.5×), `balanced` (1.7×), `performance` (2.0×), `ultra` (2.5×) |
 | `EDGESCALE_UPSCALER` | Active upscaler: `edge`, `fsr1`, `nis`, `blit`, or `nearest` |
-| `EDGESCALE_EDGE_MODE` | EdgePass mode: `quality`, `perf` (lite), `nearest` (2D pixel art), or `competitive` (sub-0.08ms esports) |
+| `EDGESCALE_EDGE_MODE` | EdgePass mode: `quality`, `perf`, `nearest`, `competitive`, or `quality-hq` |
 | `EDGESCALE_EDGE_SHARPNESS` | EdgePass post-scale sharpness (0.0 to 1.0, default 0.60) |
+| `EDGESCALE_EDGE_BEAUTIFY` | `1` = opt-in contrast/vibrancy grade on Edge (default off; matches other upscalers) |
+| `EDGESCALE_EDGE_FP16` | `1`/`0` force Edge FP16+gather on/off (default: auto on capable AMD) |
+| `EDGESCALE_EDGE_DIRECT` | `auto`/`0`/`1` — STORAGE→swapchain; `auto` skips NVIDIA (DEVICE_LOST risk); `1` opts in when STORAGE granted |
+| `EDGESCALE_VRAM_PRESSURE` | `0` disables VRAM-thrash policy (toast + spoof/spill suspend when dGPU full + low util) |
+| `EDGESCALE_SPOOF_VRAM_FORCE` | `1` keeps VRAM spoof/spill active even under pressure |
 | `EDGESCALE_FAN` | Hardware fan control mode: `auto`, `opt`, `balanced` (75%), `max` (100%), `quiet` (50%), or percent `10..100` |
 | `EDGESCALE_HOTKEYS` | In-game hotkeys mapping: `shift` (default), `alt`, `ctrl`, `ctrl_alt`, `nav`, `bare`, `none` |
 | `EDGESCALE_RCAS` | Contrast-Adaptive Sharpening pass toggle (`1` = on, `0` = off) |
@@ -554,12 +559,12 @@ Needs CMake ≥ 3.20, C++17, `glslc`, Vulkan loader, and `libx11-dev` (GL shim X
 
 ## Versioning
 
-- [`VERSION`](VERSION) — **0.15.1**
+- [`VERSION`](VERSION) — **0.16.0**
 - [`CHANGELOG.md`](CHANGELOG.md)
 - Tag `vX.Y.Z` → GitHub Actions builds Linux AppImage + tarball and Windows Setup.exe + ZIP
 
 ```sh
-git tag v0.15.1 && git push origin v0.15.1
+git tag v0.16.0 && git push origin v0.16.0
 ```
 
 ## Credits

@@ -34,7 +34,7 @@ struct Snapshot {
     Upscaler upscaler = Upscaler::Fsr1;
     float edgeSharpness = 0.60f; // 0..1 — EdgePass CAS strength
     bool edgePerf = false;       // EdgePass cheap path (edge-lite)
-    int edgeMode = 0;            // 0 = quality, 1 = perf, 2 = nearest, 3 = competitive
+    int edgeMode = 0;            // 0=quality, 1=perf, 2=nearest, 3=competitive, 4=quality-hq
     FanMode fanMode = FanMode::Auto;
     int fanPct = -1;             // -1: auto, 0..100: speed percentage
     int cpuTempC = -1;           // CPU temp in Celsius
@@ -88,6 +88,10 @@ void setFanMode(FanMode mode, int customPct = -1);
 
 // Force a toast (e.g. after apply).
 void showToast(const char* msg);
+
+// True when dGPU VRAM pressure was detected (full heap + low util). Layer uses this
+// to suspend VRAM spoof / host spill so thrashing does not continue.
+bool vramSpoofSuspended();
 
 // GPU overlay: rasterize status into a corner blit (swapchain must be TRANSFER_DST).
 struct OverlayGpu {

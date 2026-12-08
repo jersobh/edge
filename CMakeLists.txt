@@ -158,16 +158,46 @@ add_custom_command(
 )
 list(APPEND SPIRV_OUTPUTS ${SHADER_BIN_DIR}/nis_pass.comp.spv)
 
+# EdgePass: fp32 / fp16(+gather) lite + Di Zenzo quality-hq
+foreach(EDGE_PREC fp32 fp16)
+  if(EDGE_PREC STREQUAL "fp16")
+    set(EDGE_DEFS -DEDGE_FP16=1 -DEDGE_GATHER=1)
+  else()
+    set(EDGE_DEFS -DEDGE_GATHER=1)
+  endif()
+  add_custom_command(
+    OUTPUT ${SHADER_BIN_DIR}/edge_pass_${EDGE_PREC}.comp.spv
+    COMMAND ${GLSLC} -O -fshader-stage=compute ${EDGE_DEFS}
+            -o ${SHADER_BIN_DIR}/edge_pass_${EDGE_PREC}.comp.spv
+            ${SHADER_SRC_DIR}/edge_pass.comp.glsl
+    DEPENDS ${SHADER_SRC_DIR}/edge_pass.comp.glsl
+    COMMENT "Compiling edge_pass_${EDGE_PREC}.comp.spv"
+    VERBATIM
+  )
+  list(APPEND SPIRV_OUTPUTS ${SHADER_BIN_DIR}/edge_pass_${EDGE_PREC}.comp.spv)
+endforeach()
+# Legacy alias for older tooling / installs
 add_custom_command(
   OUTPUT ${SHADER_BIN_DIR}/edge_pass.comp.spv
-  COMMAND ${GLSLC} -O -fshader-stage=compute
-          -o ${SHADER_BIN_DIR}/edge_pass.comp.spv
-          ${SHADER_SRC_DIR}/edge_pass.comp.glsl
-  DEPENDS ${SHADER_SRC_DIR}/edge_pass.comp.glsl
-  COMMENT "Compiling edge_pass.comp.spv"
+  COMMAND ${CMAKE_COMMAND} -E copy
+          ${SHADER_BIN_DIR}/edge_pass_fp32.comp.spv
+          ${SHADER_BIN_DIR}/edge_pass.comp.spv
+  DEPENDS ${SHADER_BIN_DIR}/edge_pass_fp32.comp.spv
+  COMMENT "Aliasing edge_pass.comp.spv → fp32"
   VERBATIM
 )
 list(APPEND SPIRV_OUTPUTS ${SHADER_BIN_DIR}/edge_pass.comp.spv)
+
+add_custom_command(
+  OUTPUT ${SHADER_BIN_DIR}/edge_pass_hq.comp.spv
+  COMMAND ${GLSLC} -O -fshader-stage=compute
+          -o ${SHADER_BIN_DIR}/edge_pass_hq.comp.spv
+          ${SHADER_SRC_DIR}/edge_pass_hq.comp.glsl
+  DEPENDS ${SHADER_SRC_DIR}/edge_pass_hq.comp.glsl
+  COMMENT "Compiling edge_pass_hq.comp.spv"
+  VERBATIM
+)
+list(APPEND SPIRV_OUTPUTS ${SHADER_BIN_DIR}/edge_pass_hq.comp.spv)
 add_custom_target(shaders ALL DEPENDS ${SPIRV_OUTPUTS})
 
 set(XFSR_CORE_SOURCES
